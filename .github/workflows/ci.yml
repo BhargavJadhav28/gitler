@@ -64,6 +64,16 @@ jobs:
       - name: Run tests
         run: cargo test --all-features --locked
 
+      - name: Check documentation
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+      - name: Verify crate packaging
+        if: runner.os == 'Linux'
+        run: cargo package --locked --no-verify
+
       - name: Build debug profile
         run: cargo build --all-features --locked
 
@@ -191,7 +201,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          shellcheck install.sh scripts/release/*.sh tests/installers/*.sh
+          shellcheck install.sh check.sh scripts/release/*.sh tests/installers/*.sh
           bash tests/installers/test-manifests.sh
           bash tests/installers/test-install-sh.sh
           git diff --check

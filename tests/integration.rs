@@ -14,7 +14,6 @@ use bytes::Bytes;
 use gitler::{
     discovery::Peer,
     error::GitlerError,
-    path::PathError,
     protocol::{
         read_message, read_status, write_batch_header, write_manifest_chunks, write_message,
         write_single_file_header, write_u32_be, ManifestEntry, TransferHeader, TransferResponse,
@@ -240,12 +239,15 @@ impl ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-struct ChildGuard(Option<Child>);
+struct ChildGuard {
+    child: Option<Child>,
+    _stdout: Option<BufReader<std::process::ChildStdout>>,
+}
 
 impl ChildGuard {
     fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
         let mut child = self
-            .0
+            .child
             .take()
             .ok_or_else(|| std::io::Error::other("child already consumed"))?;
         child.wait()
@@ -254,7 +256,7 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -840,6 +842,8 @@ async fn adversarial_path_traversal_and_prefix_collision_rejected(
 #[cfg(unix)]
 #[tokio::test]
 async fn adversarial_symlink_escape_is_blocked() -> Result<(), Box<dyn std::error::Error>> {
+    use gitler::path::PathError;
+
     let base_tmp = tempfile::tempdir()?;
     let out_dir = base_tmp.path().join("output");
     let outside_dir = base_tmp.path().join("outside");
@@ -1590,7 +1594,14 @@ fn spawn_cli_receiver(
         .and_then(|v| v.as_str())
         .ok_or("missing fingerprint in ready event")?
         .to_owned();
-    Ok((ChildGuard(Some(child)), port, fingerprint))
+    Ok((
+        ChildGuard {
+            child: Some(child),
+            _stdout: Some(reader),
+        },
+        port,
+        fingerprint,
+    ))
 }
 
 #[test]

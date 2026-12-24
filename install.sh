@@ -207,7 +207,7 @@ print_path_commands() {
     shell_name=$(path_shell_name)
     case "$shell_name" in
         bash|zsh)
-            printf 'For this terminal, run: export PATH=%s:"$PATH"\n' "$quoted"
+            printf "For this terminal, run: export PATH=%s:\"\$PATH\"\n" "$quoted"
             printf 'To make it persistent, add that command to %s.\n' "$HOME/.${shell_name}rc"
             ;;
         fish)
@@ -215,7 +215,7 @@ print_path_commands() {
             printf 'Fish will persist that path for future sessions.\n'
             ;;
         *)
-            printf 'For this terminal, run: export PATH=%s:"$PATH"\n' "$quoted"
+            printf "For this terminal, run: export PATH=%s:\"\$PATH\"\n" "$quoted"
             printf 'For future sessions, add the command above to your shell profile.\n'
             ;;
     esac
