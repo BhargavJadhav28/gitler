@@ -17,6 +17,7 @@ concurrency:
 jobs:
   preflight:
     name: Validate release request
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -90,22 +91,16 @@ jobs:
 
           release_toolchain=$(git show "$commit:rust-toolchain.toml" | \
             python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["toolchain"]["channel"])')
-          [[ "$release_toolchain" == '1.97.1' ]] || {
-            echo "tag release toolchain $release_toolchain does not match workflow policy 1.97.1" >&2
-            exit 1
-          }
-
-          set +e
-          release_response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" 2>&1)
-          release_status=$?
-          set -e
-          if [[ "$release_status" -eq 0 ]]; then
-            echo "a GitHub Release already exists for $RELEASE_TAG" >&2
+          if [[ ! "$release_toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag release toolchain must be exact MAJOR.MINOR.PATCH: $release_toolchain" >&2
             exit 1
           fi
-          if ! grep -Eq 'HTTP/[0-9.]+[[:space:]]+404[[:space:]]' <<< "$release_response"; then
-            echo 'could not prove that no GitHub Release exists' >&2
-            printf '%s\n' "$release_response" | tail -n 5 >&2
+
+          existing_release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.id, (.draft | tostring), .tag_name] | @tsv' | \
+            awk -F'\t' -v tag="$RELEASE_TAG" '$3 == tag && !found { print; found = 1 }')
+          if [[ -n "$existing_release" ]]; then
+            echo "a GitHub Release (including drafts) already exists for $RELEASE_TAG: $existing_release" >&2
             exit 1
           fi
 
@@ -118,6 +113,7 @@ jobs:
 
   build-windows:
     name: Build Windows x86_64
+    timeout-minutes: 30
     needs: preflight
     runs-on: windows-2025
     permissions:
@@ -155,7 +151,7 @@ jobs:
           cargo fmt --check
           cargo clippy --target $env:TARGET --all-targets --all-features --locked -- -D warnings
           cargo test --target $env:TARGET --all-features --locked
-          cargo build --release --target $env:TARGET --locked
+          cargo build --release --target $env:TARGET --all-features --locked
 
       - name: Inspect and smoke-test Windows binary
         shell: pwsh
@@ -197,6 +193,7 @@ jobs:
 
   build-macos:
     name: Build macOS ${{ matrix.name }}
+    timeout-minutes: 30
     needs: preflight
     strategy:
       fail-fast: false
@@ -246,7 +243,7 @@ jobs:
           cargo fmt --check
           cargo clippy --target "$TARGET" --all-targets --all-features --locked -- -D warnings
           cargo test --target "$TARGET" --all-features --locked
-          cargo build --release --target "$TARGET" --locked
+          cargo build --release --target "$TARGET" --all-features --locked
 
       - name: Inspect and smoke-test macOS binary
         shell: bash
@@ -295,6 +292,7 @@ jobs:
 
   build-linux:
     name: Build Linux x86_64 glibc 2.35 baseline
+    timeout-minutes: 30
     needs: preflight
     runs-on: ubuntu-24.04
     container: ubuntu:22.04@sha256:0e0a0fc6d18feda9db1590da249ac93e8d5abfea8f4c3c0c849ce512b5ef8982
@@ -336,7 +334,7 @@ jobs:
           cargo fmt --check
           cargo clippy --target "$TARGET" --all-targets --all-features --locked -- -D warnings
           cargo test --target "$TARGET" --all-features --locked
-          cargo build --release --target "$TARGET" --locked
+          cargo build --release --target "$TARGET" --all-features --locked
 
       - name: Inspect and smoke-test Linux binary
         shell: bash
@@ -383,6 +381,7 @@ jobs:
 
   assemble:
     name: Assemble and verify release assets
+    timeout-minutes: 10
     needs: [preflight, build-windows, build-macos, build-linux]
     runs-on: ubuntu-24.04
     permissions:
@@ -420,6 +419,7 @@ jobs:
 
   draft:
     name: Attest and create draft release
+    timeout-minutes: 15
     needs: [preflight, assemble]
     runs-on: ubuntu-24.04
     permissions:
@@ -430,6 +430,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
       VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
       GH_TOKEN: ${{ github.token }}
     outputs:
       release_id: ${{ steps.create-release.outputs.release_id }}
@@ -459,12 +460,35 @@ jobs:
         run: |
           set -euo pipefail
           release_json="$RUNNER_TEMP/release.json"
+          release_body_file="$RUNNER_TEMP/release-body.md"
+          fallback_body="Native binaries for $RELEASE_TAG. Verify SHA256SUMS and artifact attestations before installation."
+          changelog_file="$RUNNER_TEMP/CHANGELOG.md"
+          if gh api -H 'Accept: application/vnd.github.raw' "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$COMMIT" > "$changelog_file" 2>/dev/null; then
+            python3 - "$changelog_file" "$VERSION" "$fallback_body" > "$release_body_file" <<'PY'
+          import re, sys
+          changelog_path, version, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(changelog_path, encoding="utf-8") as fh:
+              text = fh.read()
+          pattern = re.compile(
+              r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          section = match.group(1).strip() if match else ""
+          if section:
+              print(section + "\n\nVerify SHA256SUMS and artifact attestations before installation.")
+          else:
+              print(fallback)
+          PY
+          else
+            printf '%s\n' "$fallback_body" > "$release_body_file"
+          fi
           # The tag already exists. Omitting target_commitish avoids requiring
           # workflow-write authorization when the tag predates workflow fixes.
           gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$RELEASE_TAG" \
             -f name="gitler $RELEASE_TAG" \
-            -f body="Native binaries for $RELEASE_TAG. Verify SHA256SUMS and artifact attestations before installation." \
+            -F body=@"$release_body_file" \
             -F draft=true \
             -F prerelease=false \
             -F generate_release_notes=false > "$release_json"
@@ -516,6 +540,9 @@ jobs:
             actual_hash=$(sha256sum "$verify_dir/$asset_name" | awk '{ print $1 }')
             [[ "$actual_hash" == "$expected_hash" ]] || { echo "draft checksum mismatch: $asset_name" >&2; exit 1; }
           done < "$verify_dir/SHA256SUMS"
+          for asset in "$verify_dir"/*; do
+            gh attestation verify "$asset" -R "$GITHUB_REPOSITORY"
+          done
           chmod 755 "$verify_dir/gitler-v$VERSION-linux-x86_64-gnu"
           version_output=$("$verify_dir/gitler-v$VERSION-linux-x86_64-gnu" --version)
           [[ "$version_output" == "gitler $VERSION" ]]
@@ -523,6 +550,7 @@ jobs:
 
   publish:
     name: Publish approved draft release
+    timeout-minutes: 10
     needs: [preflight, draft]
     runs-on: ubuntu-24.04
     environment:

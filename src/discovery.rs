@@ -1,3 +1,5 @@
+//! Local-network receiver discovery and advertisement via mDNS.
+
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -13,34 +15,60 @@ use tracing::warn;
 
 use crate::protocol::VERSION;
 
-pub(crate) const SERVICE_TYPE: &str = "_gitler._udp.local.";
+/// mDNS service type used to advertise and discover `gitler` receivers.
+pub const SERVICE_TYPE: &str = "_gitler._udp.local.";
 
+const SELECTOR_SETTLE_WINDOW: Duration = Duration::from_millis(200);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A verified receiver discovered on the local network.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Peer {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) address: SocketAddr,
-    pub(crate) fingerprint: [u8; 32],
+pub struct Peer {
+    /// Short hexadecimal identifier derived from the first 6 bytes of `fingerprint`.
+    pub id: String,
+    /// Human-readable device name advertised by the receiver.
+    pub name: String,
+    /// Reachable UDP socket address for the receiver's QUIC listener.
+    pub address: SocketAddr,
+    /// SHA-256 fingerprint of the receiver's ephemeral TLS certificate.
+    pub fingerprint: [u8; 32],
 }
 
+/// Errors returned by mDNS discovery or service advertisement.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DiscoveryError {
+pub enum DiscoveryError {
+    /// Advertised device name was empty or exceeded the mDNS TXT record limit.
+    #[error("device name must be 1 to 250 UTF-8 bytes")]
+    InvalidName,
+
+    /// An underlying `mdns-sd` daemon or browse operation failed.
     #[error("mDNS operation failed: {0}")]
     Mdns(String),
 }
 
-pub(crate) struct Advertisement {
+/// Active mDNS advertisement handle for a running receiver.
+pub struct Advertisement {
     daemon: Option<ServiceDaemon>,
     monitor_task: JoinHandle<()>,
 }
 
 impl Advertisement {
-    pub(crate) fn publish(
+    /// Publishes this receiver's mDNS service record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError::InvalidName`] if `name` is empty or exceeds the mDNS TXT record
+    /// byte limit (`"name=".len() + name.len() <= 255`), or [`DiscoveryError::Mdns`] if the mDNS
+    /// daemon cannot be started, configured, or registered.
+    pub fn publish(
         name: &str,
         port: u16,
         fingerprint: [u8; 32],
         bind: Ipv4Addr,
     ) -> Result<Self, DiscoveryError> {
+        if name.trim().is_empty() || "name=".len() + name.len() > 255 {
+            return Err(DiscoveryError::InvalidName);
+        }
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
         let fingerprint_hex = hex::encode(fingerprint);
         let id = fingerprint_hex[..12].to_owned();
@@ -85,7 +113,7 @@ impl Advertisement {
         });
         if let Err(error) = daemon.register(service) {
             monitor_task.abort();
-            let _ = daemon.shutdown();
+            spawn_daemon_shutdown(daemon);
             return Err(mdns_error(error));
         }
 
@@ -95,26 +123,66 @@ impl Advertisement {
         })
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    /// Stops the background monitor task and shuts down the mDNS daemon on a blocking thread.
+    pub async fn shutdown_async(&mut self) {
         self.monitor_task.abort();
-        shutdown_daemon(&mut self.daemon);
+        if let Some(daemon) = self.daemon.take() {
+            let _ = tokio::task::spawn_blocking(move || shutdown_daemon_blocking(daemon)).await;
+        }
+    }
+
+    /// Stops the background monitor task and triggers non-blocking daemon shutdown.
+    pub fn shutdown(&mut self) {
+        self.monitor_task.abort();
+        if let Some(daemon) = self.daemon.take() {
+            spawn_daemon_shutdown(daemon);
+        }
     }
 }
 
 impl Drop for Advertisement {
     fn drop(&mut self) {
         self.monitor_task.abort();
-        shutdown_daemon(&mut self.daemon);
+        if let Some(daemon) = self.daemon.take() {
+            spawn_daemon_shutdown(daemon);
+        }
     }
 }
 
-pub(crate) async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, DiscoveryError> {
+/// Browses the local network for compatible `gitler` receivers until `duration` elapses.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::Mdns`] if starting the browse or receiving daemon errors fails.
+pub async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, DiscoveryError> {
+    discover_peers_fast(duration, None).await
+}
+
+/// Browses for compatible `gitler` receivers with early exit when `selector` is provided.
+///
+/// - On an exact 12-hex-character `id` match, discovery returns immediately.
+/// - On a name substring or ID prefix match, the remaining wait is clamped to a short 200 ms
+///   settle window so ambiguous matches are still detected.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::Mdns`] if starting the browse or receiving daemon errors fails.
+pub async fn discover_peers_fast(
+    duration: Duration,
+    selector: Option<&str>,
+) -> Result<Vec<Peer>, DiscoveryError> {
     let daemon = ServiceDaemon::new().map_err(mdns_error)?;
-    let guard = DaemonGuard(daemon);
-    let events = guard.daemon().browse(SERVICE_TYPE).map_err(mdns_error)?;
-    let monitor = guard.daemon().monitor().map_err(mdns_error)?;
-    let deadline = Instant::now() + duration;
-    let mut peers = HashMap::<String, Peer>::new();
+    let mut guard = DaemonGuard(Some(daemon));
+    let events = guard.daemon()?.browse(SERVICE_TYPE).map_err(mdns_error)?;
+    let monitor = guard.daemon()?.monitor().map_err(mdns_error)?;
+
+    let normalized_selector = selector.map(str::to_lowercase);
+    let exact_id_query = normalized_selector
+        .as_deref()
+        .is_some_and(|q| q.len() == 12 && q.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut settle_clamped = false;
+    let mut deadline = Instant::now() + duration;
+    let mut peers = HashMap::<[u8; 32], Peer>::new();
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -130,7 +198,10 @@ pub(crate) async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, Disc
                     Err(error) => Err(DiscoveryError::Mdns(error.to_string())),
                 },
                 event = monitor.recv_async() => match event {
-                    Ok(DaemonEvent::Error(error)) => Err(mdns_error(error)),
+                    Ok(DaemonEvent::Error(error)) => {
+                        warn!(%error, "mDNS browse error");
+                        Ok(None)
+                    }
                     Ok(_) => Ok(None),
                     Err(error) => Err(DiscoveryError::Mdns(error.to_string())),
                 },
@@ -140,7 +211,17 @@ pub(crate) async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, Disc
 
         match next {
             Ok(Ok(Some(peer))) => {
-                peers.insert(peer.id.clone(), peer);
+                if let Some(ref query) = normalized_selector {
+                    if exact_id_query && peer.id.eq_ignore_ascii_case(query) {
+                        peers.insert(peer.fingerprint, peer);
+                        break;
+                    }
+                    if !settle_clamped && peer_matches_selector(&peer, query) {
+                        deadline = deadline.min(Instant::now() + SELECTOR_SETTLE_WINDOW);
+                        settle_clamped = true;
+                    }
+                }
+                peers.insert(peer.fingerprint, peer);
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => return Err(error),
@@ -148,14 +229,22 @@ pub(crate) async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, Disc
         }
     }
 
-    let _ = guard.daemon().stop_browse(SERVICE_TYPE);
+    if let Some(daemon) = guard.take() {
+        spawn_stop_and_shutdown(daemon);
+    }
 
     let mut peers: Vec<_> = peers.into_values().collect();
     peers.sort_by_cached_key(|peer| peer.name.to_lowercase());
     Ok(peers)
 }
 
-pub(crate) fn local_device_name() -> String {
+fn peer_matches_selector(peer: &Peer, lowercase_query: &str) -> bool {
+    peer.name.to_lowercase().contains(lowercase_query)
+        || peer.id.to_lowercase().starts_with(lowercase_query)
+}
+
+/// Returns the local machine hostname, falling back to `"gitler-device"` when unavailable.
+pub fn local_device_name() -> String {
     hostname::get()
         .ok()
         .and_then(|name| name.into_string().ok())
@@ -194,7 +283,7 @@ fn parse_peer(service: &ResolvedService) -> Option<Peer> {
         .into_iter()
         .filter(|address| !address.is_unspecified() && !address.is_multicast())
         .collect();
-    addresses.sort_by_key(|address| (address.is_loopback(), *address));
+    addresses.sort_by_key(|address| (ipv4_rank(*address), *address));
     let address = SocketAddr::V4(SocketAddrV4::new(*addresses.first()?, service.get_port()));
 
     Some(Peer {
@@ -203,6 +292,29 @@ fn parse_peer(service: &ResolvedService) -> Option<Peer> {
         address,
         fingerprint,
     })
+}
+
+/// Ranks candidate IPv4 addresses for LAN peer connectivity.
+///
+/// Lower tiers are preferred:
+/// - Tier 0: `192.168.0.0/16` and `10.0.0.0/8` (standard LAN)
+/// - Tier 1: `172.16.0.0/12` excluding `172.17.0.0/16` (private non-docker ranges)
+/// - Tier 2: `172.17.0.0/16` (common Docker/WSL bridge) and other routable IPv4
+/// - Tier 3: `169.254.0.0/16` (link-local)
+/// - Tier 4: `127.0.0.0/8` (loopback)
+pub(crate) fn ipv4_rank(address: Ipv4Addr) -> u8 {
+    let [a, b, _, _] = address.octets();
+    if address.is_loopback() {
+        4
+    } else if address.is_link_local() {
+        3
+    } else if (a == 192 && b == 168) || a == 10 {
+        0
+    } else if a == 172 && (16..=31).contains(&b) && b != 17 {
+        1
+    } else {
+        2
+    }
 }
 
 fn instance_name(name: &str, id: &str) -> String {
@@ -223,27 +335,45 @@ fn mdns_error(error: mdns_sd::Error) -> DiscoveryError {
     DiscoveryError::Mdns(error.to_string())
 }
 
-fn shutdown_daemon(daemon: &mut Option<ServiceDaemon>) {
-    let Some(daemon) = daemon.take() else {
-        return;
-    };
+fn shutdown_daemon_blocking(daemon: ServiceDaemon) {
     if let Ok(status) = daemon.shutdown() {
-        let _ = status.recv_timeout(Duration::from_secs(1));
+        let _ = status.recv_timeout(SHUTDOWN_TIMEOUT);
     }
 }
 
-struct DaemonGuard(ServiceDaemon);
+fn spawn_daemon_shutdown(daemon: ServiceDaemon) {
+    let _ = std::thread::Builder::new()
+        .name("gitler-mdns-shutdown".to_owned())
+        .spawn(move || shutdown_daemon_blocking(daemon));
+}
+
+fn spawn_stop_and_shutdown(daemon: ServiceDaemon) {
+    let _ = std::thread::Builder::new()
+        .name("gitler-mdns-shutdown".to_owned())
+        .spawn(move || {
+            let _ = daemon.stop_browse(SERVICE_TYPE);
+            shutdown_daemon_blocking(daemon);
+        });
+}
+
+struct DaemonGuard(Option<ServiceDaemon>);
 
 impl DaemonGuard {
-    fn daemon(&self) -> &ServiceDaemon {
-        &self.0
+    fn daemon(&self) -> Result<&ServiceDaemon, DiscoveryError> {
+        self.0
+            .as_ref()
+            .ok_or_else(|| DiscoveryError::Mdns("mDNS daemon already shut down".to_owned()))
+    }
+
+    fn take(&mut self) -> Option<ServiceDaemon> {
+        self.0.take()
     }
 }
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        if let Ok(status) = self.0.shutdown() {
-            let _ = status.recv_timeout(Duration::from_secs(1));
+        if let Some(daemon) = self.0.take() {
+            spawn_stop_and_shutdown(daemon);
         }
     }
 }
@@ -256,7 +386,7 @@ mod tests {
 
     use crate::protocol::VERSION;
 
-    use super::{instance_name, parse_peer, SERVICE_TYPE};
+    use super::{instance_name, parse_peer, peer_matches_selector, Peer, SERVICE_TYPE};
 
     fn resolved_service(
         properties: HashMap<String, String>,
@@ -290,6 +420,21 @@ mod tests {
     #[test]
     fn instance_name_should_use_fallback_when_name_is_empty() {
         assert_eq!(instance_name("!!!", "abc123"), "gitler-abc123");
+    }
+
+    #[test]
+    fn peer_matches_selector_should_match_name_or_id_prefix() {
+        let peer = Peer {
+            id: "aabbcc112233".to_owned(),
+            name: "Studio-Mac".to_owned(),
+            address: "192.168.1.20:4242"
+                .parse::<SocketAddr>()
+                .unwrap_or_else(|_| unreachable!("valid static socket address")),
+            fingerprint: [0_u8; 32],
+        };
+        assert!(peer_matches_selector(&peer, "studio"));
+        assert!(peer_matches_selector(&peer, "aabb"));
+        assert!(!peer_matches_selector(&peer, "other"));
     }
 
     #[test]
@@ -336,5 +481,47 @@ mod tests {
 
         assert!(parse_peer(&service).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn ipv4_rank_should_prefer_lan_over_docker_link_local_and_loopback() {
+        use std::net::Ipv4Addr;
+
+        use super::ipv4_rank;
+
+        assert_eq!(ipv4_rank(Ipv4Addr::new(192, 168, 1, 10)), 0);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(10, 0, 0, 5)), 0);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(172, 20, 0, 1)), 1);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(172, 17, 0, 1)), 2);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(203, 0, 113, 9)), 2);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(169, 254, 1, 2)), 3);
+        assert_eq!(ipv4_rank(Ipv4Addr::new(127, 0, 0, 1)), 4);
+    }
+
+    #[test]
+    fn parse_peer_should_prefer_lan_over_docker_bridge() -> Result<(), Box<dyn std::error::Error>> {
+        let service = resolved_service(properties([7_u8; 32]), "172.17.0.1,192.168.1.20")?;
+
+        let peer = parse_peer(&service).ok_or("valid peer was rejected")?;
+
+        assert_eq!(peer.address, "192.168.1.20:4242".parse::<SocketAddr>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_should_reject_empty_or_oversized_name() {
+        use std::net::Ipv4Addr;
+
+        use super::{Advertisement, DiscoveryError};
+
+        assert!(matches!(
+            Advertisement::publish("", 4242, [1_u8; 32], Ipv4Addr::LOCALHOST),
+            Err(DiscoveryError::InvalidName)
+        ));
+        let too_long = "a".repeat(251); // "name=" (5) + 251 = 256 > 255
+        assert!(matches!(
+            Advertisement::publish(&too_long, 4242, [1_u8; 32], Ipv4Addr::LOCALHOST),
+            Err(DiscoveryError::InvalidName)
+        ));
     }
 }

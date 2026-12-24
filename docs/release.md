@@ -7,22 +7,25 @@ the next unused stable version.
 
 Keep the working tree focused. Do not modify an already-published release.
 
-Run the local checks:
+Run the local checks (or `./check.sh full` plus `cargo package`):
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-features --locked
+cargo build --all-features --locked
+cargo build --release --all-features --locked
 cargo package --locked --allow-dirty
 
 sh -n install.sh
-bash tests/installers/test-install-sh.sh
+shellcheck install.sh scripts/release/*.sh tests/installers/*.sh
 bash tests/installers/test-manifests.sh
+bash tests/installers/test-install-sh.sh
 git diff --check
 ```
 
-Windows installer syntax and `WhatIf` checks run in CI. Let CI complete before
-publishing.
+Windows installer syntax and `WhatIf` checks and the macOS check job run in CI.
+Let CI complete before publishing.
 
 ## 2. Prepare the version
 
@@ -43,8 +46,10 @@ Make sure the tag version is on the protected default branch:
 git status
 git diff --check
 
-git add Cargo.toml Cargo.lock CHANGELOG.md README.md install.sh install.ps1 \
-  .github/workflows tests scripts docs
+# Stage only the specific files belonging to this release (avoid broad directories):
+git add Cargo.toml Cargo.lock CHANGELOG.md
+# Add any other modified release files explicitly, e.g.:
+# git add README.md install.sh install.ps1 .github/workflows/ci.yml .github/workflows/release.yml
 
 git commit -m "Prepare vX.Y.Z release"
 git push origin main
@@ -81,20 +86,42 @@ On GitHub:
 4. Enter the exact tag `vX.Y.Z`.
 5. Run the workflow.
 
-Do **not** create the GitHub Release manually. The workflow validates the tag,
-builds the four supported binaries, creates checksums and attestations, creates
-a draft release, and verifies its seven assets:
+Do **not** create the GitHub Release manually. The workflow validates the tag
+(including checking that no existing release or draft release uses `vX.Y.Z`),
+builds the four supported binaries with `--all-features --locked`, assembles
+the seven-file release contract, and runs the `draft` job in this order:
 
-- Windows x86_64 binary
-- macOS Intel binary
-- macOS Apple Silicon binary
-- Linux x86_64 glibc binary
-- `install.sh`
-- `install.ps1`
-- `SHA256SUMS`
+1. Downloads the assembled seven-file artifact (`release-assets`).
+2. Generates provenance attestations (`actions/attest`) for every asset.
+3. Verifies every local asset attestation against the repository.
+4. Creates the draft release with the matching `## [X.Y.Z]` section from
+   `CHANGELOG.md` (or fallback text if missing).
+5. Uploads the complete seven-file asset set once:
+   - Windows x86_64 binary
+   - macOS Intel binary
+   - macOS Apple Silicon binary
+   - Linux x86_64 glibc binary
+   - `install.sh`
+   - `install.ps1`
+   - `SHA256SUMS`
+6. Re-downloads all seven draft assets through the GitHub API and verifies
+   asset count/names, `SHA256SUMS` equality, per-file SHA-256 checksums,
+   `gh attestation verify` on every re-downloaded draft asset, and the Linux
+   binary's `--version` and `--help` output.
 
 After the draft verification succeeds, review the draft and approve the
 `production` environment. The workflow then publishes the release as latest.
+
+If a release run fails after creating a **draft** release (before publication),
+delete that draft release before re-running the workflow for the same tag:
+
+```sh
+gh release delete vX.Y.Z --yes
+```
+
+`preflight` rejects any existing release — including drafts — so retries fail
+fast until the stale draft is removed. Never delete or modify an
+already-published release.
 
 ## 6. Verify after publication
 

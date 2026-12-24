@@ -17,9 +17,13 @@ NO_MODIFY_PATH=0
 PATH_MODIFICATION_REQUIRED=0
 PATH_SETUP_ACTIVE=0
 PATH_SETUP_REASON=''
+PATH_ERROR=''
 REMOVE_PATH=0
 UNINSTALL=0
 DRY_RUN=0
+
+MAX_BINARY_BYTES=104857600
+MAX_MANIFEST_BYTES=1048576
 
 TMP_DIR=''
 STATE_TMP_FILE=''
@@ -226,11 +230,12 @@ print_path_fallback() {
     print_path_commands
 }
 
-assert_no_symlink_components() {
+check_no_symlink_components() {
     path=$1
     while :; do
         if [ -L "$path" ]; then
-            fail "refusing symlinked path component '$path'"
+            PATH_ERROR="refusing symlinked path component '$path'"
+            return 1
         fi
         [ "$path" = '/' ] && break
         case "$path" in
@@ -243,6 +248,11 @@ assert_no_symlink_components() {
         [ "$parent" = "$path" ] && break
         path=$parent
     done
+    return 0
+}
+
+assert_no_symlink_components() {
+    check_no_symlink_components "$1" || fail "$PATH_ERROR"
 }
 
 resolve_install_dir() {
@@ -397,13 +407,31 @@ resolve_exact_release() {
     fi
     status=$(cat "$status_file")
     case "$status" in
-        200) ;;
-        403|429) fail "GitHub API rate limit reached while resolving '$requested_tag'; retry later" ;;
+        200)
+            validate_release_metadata "$release_file" "release '$requested_tag'" "$requested_tag"
+            ;;
+        403|429)
+            RESOLVED_TAG=$requested_tag
+            RESOLVED_VERSION=${requested_tag#v}
+            validate_version "$RESOLVED_VERSION"
+            ASSET_NAME="gitler-v${RESOLVED_VERSION}-${ASSET_SUFFIX}"
+            printf 'gitler installer: GitHub API rate limit reached (HTTP %s); falling back to direct release download for %s with strict SHA256SUMS and version verification.\n' "$status" "$requested_tag" >&2
+            ;;
         404) fail "GitHub Release '$requested_tag' does not exist or is not publicly available" ;;
         *) fail "GitHub Release API for '$requested_tag' returned HTTP $status" ;;
     esac
+}
 
-    validate_release_metadata "$release_file" "release '$requested_tag'" "$requested_tag"
+check_file_size() {
+    file=$1
+    max_bytes=$2
+    label=$3
+    [ -f "$file" ] || fail "downloaded $label is not a regular file"
+    size=$(wc -c < "$file" | tr -d '[:space:]')
+    case "$size" in
+        ''|*[!0-9]*) fail "could not determine size of downloaded $label" ;;
+    esac
+    [ "$size" -le "$max_bytes" ] || fail "downloaded $label exceeds maximum allowed size ($max_bytes bytes)"
 }
 
 download_https() {
@@ -570,43 +598,81 @@ write_path_block() {
 
 append_path_block() {
     shell=$1
-    profile=$(path_profile_for_shell "$shell") || fail 'unknown shell; PATH profile editing supports Bash, Zsh, and Fish only'
+    if ! profile=$(path_profile_for_shell "$shell"); then
+        PATH_ERROR='unknown shell; PATH profile editing supports Bash, Zsh, and Fish only'
+        return 1
+    fi
     case "$profile" in
-        *[![:print:]]*) fail 'shell profile path contains control characters' ;;
+        *[![:print:]]*)
+            PATH_ERROR='shell profile path contains control characters'
+            return 1
+            ;;
     esac
-    assert_no_symlink_components "$profile"
+    check_no_symlink_components "$profile" || return 1
     if [ -L "$profile" ]; then
-        fail "refusing to edit symlinked shell profile '$profile'"
+        PATH_ERROR="refusing to edit symlinked shell profile '$profile'"
+        return 1
     fi
     if [ -e "$profile" ] && [ ! -f "$profile" ]; then
-        fail "shell profile '$profile' is not a regular file"
+        PATH_ERROR="shell profile '$profile' is not a regular file"
+        return 1
     fi
     if [ "$shell" = fish ]; then
-        mkdir -p "$HOME/.config/fish/conf.d"
+        mkdir -p "$HOME/.config/fish/conf.d" || {
+            PATH_ERROR="could not create fish configuration directory '$HOME/.config/fish/conf.d'"
+            return 1
+        }
     fi
 
     block=$TMP_DIR/path-block
-    write_path_block "$shell" "$INSTALL_DIR" "$block"
+    write_path_block "$shell" "$INSTALL_DIR" "$block" || {
+        PATH_ERROR='could not generate PATH block'
+        return 1
+    }
     if [ -f "$profile" ] && grep -Fq '# >>> gitler installer PATH (do not edit) >>>' "$profile"; then
-        fail "PATH block already exists in '$profile'; refusing to create a duplicate"
+        PATH_ERROR="PATH block already exists in '$profile'; refusing to create a duplicate"
+        return 1
     fi
     profile_tmp="$profile.gitler.tmp.$$"
     if [ -e "$profile_tmp" ] || [ -L "$profile_tmp" ]; then
-        fail "temporary shell profile path already exists '$profile_tmp'"
+        PATH_ERROR="temporary shell profile path already exists '$profile_tmp'"
+        return 1
     fi
     PATH_PROFILE_TMP=$profile_tmp
     if [ -f "$profile" ]; then
-        cp -p "$profile" "$profile_tmp" || fail "could not stage shell profile '$profile'"
+        cp -p "$profile" "$profile_tmp" || {
+            PATH_ERROR="could not stage shell profile '$profile'"
+            return 1
+        }
     else
-        : > "$profile_tmp" || fail "could not create shell profile '$profile'"
+        : > "$profile_tmp" || {
+            PATH_ERROR="could not create shell profile '$profile'"
+            return 1
+        }
     fi
-    cat "$block" >> "$profile_tmp" || fail "could not append PATH block for '$profile'"
-    mv "$profile_tmp" "$profile" || fail "could not atomically update shell profile '$profile'"
+    if [ -s "$profile_tmp" ]; then
+        last_byte=$(tail -c 1 "$profile_tmp" | od -An -t x1 | tr -d '[:space:]')
+        if [ "$last_byte" != '0a' ]; then
+            printf '\n' >> "$profile_tmp" || {
+                PATH_ERROR="could not append newline to shell profile '$profile'"
+                return 1
+            }
+        fi
+    fi
+    cat "$block" >> "$profile_tmp" || {
+        PATH_ERROR="could not append PATH block for '$profile'"
+        return 1
+    }
+    mv "$profile_tmp" "$profile" || {
+        PATH_ERROR="could not atomically update shell profile '$profile'"
+        return 1
+    }
     PATH_PROFILE_TMP=''
 
     CURRENT_PATH_SHELL=$shell
     CURRENT_PATH_FILE=$profile
     CURRENT_PATH_HASH=$(hash_file "$block")
+    return 0
 }
 
 remove_path_block() {
@@ -679,24 +745,38 @@ snapshot_path_profile() {
     PATH_SNAPSHOT_EXISTS=0
     PATH_SNAPSHOT_READY=0
     if [ -e "$profile" ] || [ -L "$profile" ]; then
-        [ -f "$profile" ] && [ ! -L "$profile" ] || fail "shell profile '$profile' is not a regular file"
-        cp -p "$profile" "$PATH_SNAPSHOT_FILE" || fail "could not snapshot shell profile '$profile'"
+        if [ ! -f "$profile" ] || [ -L "$profile" ]; then
+            PATH_ERROR="shell profile '$profile' is not a regular file"
+            return 1
+        fi
+        cp -p "$profile" "$PATH_SNAPSHOT_FILE" || {
+            PATH_ERROR="could not snapshot shell profile '$profile'"
+            return 1
+        }
         PATH_SNAPSHOT_EXISTS=1
     fi
     PATH_SNAPSHOT_READY=1
+    return 0
 }
 
 restore_path_profile_snapshot() {
     [ "$PATH_SNAPSHOT_READY" -eq 1 ] || return 0
+    restore_ok=0
     if [ "$PATH_SNAPSHOT_EXISTS" -eq 1 ]; then
-        cp -p "$PATH_SNAPSHOT_FILE" "$PATH_SNAPSHOT_PROFILE" ||
-            fail "could not restore shell profile '$PATH_SNAPSHOT_PROFILE'"
+        if ! cp -p "$PATH_SNAPSHOT_FILE" "$PATH_SNAPSHOT_PROFILE"; then
+            PATH_ERROR="could not restore shell profile '$PATH_SNAPSHOT_PROFILE'"
+            restore_ok=1
+        fi
     else
-        rm -f "$PATH_SNAPSHOT_PROFILE" || fail "could not remove incomplete shell profile '$PATH_SNAPSHOT_PROFILE'"
+        if ! rm -f "$PATH_SNAPSHOT_PROFILE"; then
+            PATH_ERROR="could not remove incomplete shell profile '$PATH_SNAPSHOT_PROFILE'"
+            restore_ok=1
+        fi
     fi
     PATH_SNAPSHOT_FILE=''
     PATH_SNAPSHOT_PROFILE=''
     PATH_SNAPSHOT_READY=0
+    return "$restore_ok"
 }
 
 configure_path() {
@@ -709,15 +789,48 @@ configure_path() {
         return 0
     fi
 
-    path_profile=$(path_profile_for_shell "$shell_name") || fail 'could not resolve shell profile for PATH management'
+    if ! path_profile=$(path_profile_for_shell "$shell_name"); then
+        if [ "$PATH_MODIFICATION_REQUIRED" -eq 1 ]; then
+            fail 'could not resolve shell profile for PATH management'
+        fi
+        PATH_SETUP_REASON='could not resolve shell profile for PATH management'
+        return 0
+    fi
     PATH_SETUP_ACTIVE=1
-    snapshot_path_profile "$path_profile"
-    append_path_block "$shell_name"
+    if ! snapshot_path_profile "$path_profile"; then
+        PATH_SETUP_ACTIVE=0
+        if [ "$PATH_MODIFICATION_REQUIRED" -eq 1 ]; then
+            fail "$PATH_ERROR"
+        fi
+        PATH_SETUP_REASON=$PATH_ERROR
+        return 0
+    fi
+    if ! append_path_block "$shell_name"; then
+        append_error=$PATH_ERROR
+        CURRENT_PATH_SHELL='none'
+        CURRENT_PATH_FILE=''
+        CURRENT_PATH_HASH=''
+        if [ -n "$PATH_PROFILE_TMP" ] && [ -e "$PATH_PROFILE_TMP" ]; then
+            rm -f "$PATH_PROFILE_TMP" || true
+            PATH_PROFILE_TMP=''
+        fi
+        if ! restore_path_profile_snapshot; then
+            printf 'gitler installer: %s\n' "$PATH_ERROR" >&2
+        fi
+        PATH_SETUP_ACTIVE=0
+        if [ "$PATH_MODIFICATION_REQUIRED" -eq 1 ]; then
+            fail "$append_error"
+        fi
+        PATH_SETUP_REASON=$append_error
+        return 0
+    fi
     if ! write_state "$CURRENT_VERSION" "$CURRENT_ASSET" "$CURRENT_HASH" "$CURRENT_PATH_SHELL" "$CURRENT_PATH_FILE" "$CURRENT_PATH_HASH"; then
         CURRENT_PATH_SHELL='none'
         CURRENT_PATH_FILE=''
         CURRENT_PATH_HASH=''
-        restore_path_profile_snapshot
+        if ! restore_path_profile_snapshot; then
+            printf 'gitler installer: %s\n' "$PATH_ERROR" >&2
+        fi
         PATH_SETUP_ACTIVE=0
         if [ "$PATH_MODIFICATION_REQUIRED" -eq 1 ]; then
             fail 'installer state update failed; PATH block was restored'
@@ -902,13 +1015,13 @@ if [ "$REMOVE_PATH" -eq 1 ] && [ "$MANAGED_INSTALL" -eq 1 ]; then
     old_path_shell=$CURRENT_PATH_SHELL
     old_path_file=$CURRENT_PATH_FILE
     old_path_hash=$CURRENT_PATH_HASH
-    snapshot_path_profile "$CURRENT_PATH_FILE"
+    snapshot_path_profile "$CURRENT_PATH_FILE" || fail "$PATH_ERROR"
     remove_path_block
     if ! write_state "$CURRENT_VERSION" "$CURRENT_ASSET" "$CURRENT_HASH" "$CURRENT_PATH_SHELL" "$CURRENT_PATH_FILE" "$CURRENT_PATH_HASH"; then
         CURRENT_PATH_SHELL=$old_path_shell
         CURRENT_PATH_FILE=$old_path_file
         CURRENT_PATH_HASH=$old_path_hash
-        restore_path_profile_snapshot
+        restore_path_profile_snapshot || fail "$PATH_ERROR"
         fail 'installer state update failed; PATH block was restored'
     fi
     PATH_SNAPSHOT_FILE=''
@@ -934,25 +1047,17 @@ binary_url="https://github.com/$REPOSITORY/releases/download/$RESOLVED_TAG/$ASSE
 manifest_file=$TMP_DIR/SHA256SUMS
 binary_file=$TMP_DIR/$ASSET_NAME
 download_https "$manifest_url" "$manifest_file"
-download_https "$binary_url" "$binary_file"
+check_file_size "$manifest_file" "$MAX_MANIFEST_BYTES" 'SHA256SUMS'
 validate_manifest "$manifest_file" "$RESOLVED_VERSION"
-actual_hash=$(hash_file "$binary_file")
-[ "$actual_hash" = "$DOWNLOADED_HASH" ] || fail "checksum mismatch for downloaded $ASSET_NAME"
-chmod 755 "$binary_file"
-
-version_output=$("$binary_file" --version 2>&1) || fail 'downloaded executable failed --version; no existing installation was changed'
-[ "$version_output" = "$PROGRAM $RESOLVED_VERSION" ] ||
-    fail "downloaded executable reported '$version_output', expected '$PROGRAM $RESOLVED_VERSION'"
-"$binary_file" --help >/dev/null 2>&1 || fail 'downloaded executable failed --help; no existing installation was changed'
 
 if [ "$MANAGED_INSTALL" -eq 1 ]; then
     comparison=$(compare_versions "$RESOLVED_VERSION" "$CURRENT_VERSION")
     [ "$comparison" -ge 0 ] || [ "$ALLOW_DOWNGRADE" -eq 1 ] ||
         fail "installed version $CURRENT_VERSION is newer; use --allow-downgrade explicitly"
-    if [ "$comparison" -eq 0 ] && [ "$CURRENT_HASH" != "$actual_hash" ] && [ "$FORCE" -eq 0 ]; then
+    if [ "$comparison" -eq 0 ] && [ "$CURRENT_HASH" != "$DOWNLOADED_HASH" ] && [ "$FORCE" -eq 0 ]; then
         fail 'same-version managed binary differs from the release; use --force to replace it'
     fi
-    if [ "$comparison" -eq 0 ] && [ "$CURRENT_HASH" = "$actual_hash" ] && [ "$FORCE" -eq 0 ]; then
+    if [ "$comparison" -eq 0 ] && [ "$CURRENT_HASH" = "$DOWNLOADED_HASH" ] && [ "$FORCE" -eq 0 ]; then
         RESOLVED_VERSION="$CURRENT_VERSION"
         if [ "$MODIFY_PATH" -eq 1 ] && [ "$CURRENT_PATH_SHELL" = none ]; then
             configure_path
@@ -964,6 +1069,11 @@ if [ "$MANAGED_INSTALL" -eq 1 ]; then
 else
     [ "$FORCE" -eq 0 ] || fail '--force is only valid for an existing installer-managed directory'
 fi
+
+download_https "$binary_url" "$binary_file"
+check_file_size "$binary_file" "$MAX_BINARY_BYTES" "$ASSET_NAME"
+actual_hash=$(hash_file "$binary_file")
+[ "$actual_hash" = "$DOWNLOADED_HASH" ] || fail "checksum mismatch for downloaded $ASSET_NAME"
 
 if [ "$INSTALLATION_EXISTS" -eq 0 ]; then
     mkdir -p "$INSTALL_DIR"
@@ -982,9 +1092,10 @@ if [ -e "$STAGE_FILE" ] || [ -L "$STAGE_FILE" ] || [ -e "$ROLLBACK_FILE" ] || [ 
 fi
 cp "$binary_file" "$STAGE_FILE"
 chmod 755 "$STAGE_FILE"
-stage_version=$("$STAGE_FILE" --version 2>&1) || fail 'staged executable failed --version'
-[ "$stage_version" = "$PROGRAM $RESOLVED_VERSION" ] || fail 'staged executable version mismatch'
-"$STAGE_FILE" --help >/dev/null 2>&1 || fail 'staged executable failed --help'
+stage_version=$("$STAGE_FILE" --version 2>&1) || fail 'staged executable failed --version; no existing installation was changed'
+[ "$stage_version" = "$PROGRAM $RESOLVED_VERSION" ] ||
+    fail "staged executable reported '$stage_version', expected '$PROGRAM $RESOLVED_VERSION'"
+"$STAGE_FILE" --help >/dev/null 2>&1 || fail 'staged executable failed --help; no existing installation was changed'
 
 had_old=0
 if [ -f "$BINARY_PATH" ] && [ ! -L "$BINARY_PATH" ]; then

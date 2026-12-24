@@ -29,8 +29,8 @@ Included:
 - POSIX `sh` Unix installer and PowerShell Windows installer.
 - SHA-256 checksums, GitHub artifact attestations, draft-first publishing, and
   documented verification.
-- Transactional upgrade, optional PATH setup, narrow uninstall, and clear
-  failures.
+- Transactional upgrade, automatic best-effort PATH setup with opt-outs, narrow
+  uninstall, and clear failures.
 
 Deferred:
 
@@ -83,7 +83,7 @@ SHA256SUMS
 Rules:
 
 - Build every executable from exact annotated release tag with
-  `cargo build --release --locked`.
+  `cargo build --release --all-features --locked`.
 - Copy installer scripts from same tagged source.
 - Use direct executables, not archives. This avoids extraction, traversal,
   symlink, and executable-bit handling risks.
@@ -166,9 +166,13 @@ Requirements:
   directory.
 - Atomic replacement: verify temporary download, stage on destination
   filesystem, then rename over managed executable.
-- Default does not change PATH. Print current-shell and persistent-shell command.
-- `--modify-path` explicitly adds one marked, idempotent block only for Bash,
-  Zsh, or Fish. `--remove-path` removes only unchanged owned block.
+- Default installs automatically attempt best-effort PATH setup by adding one
+  marked, idempotent block only for Bash, Zsh, or Fish. If automatic profile
+  editing is unsupported or fails, print copy-paste fallback commands and exit
+  `0`.
+- `--modify-path` requires PATH setup (failing non-zero if profile editing
+  fails). `--no-modify-path` skips profile edits and prints fallback commands.
+  `--remove-path` removes only the unchanged owned block.
 
 Supported options:
 
@@ -178,6 +182,7 @@ Supported options:
 --force
 --allow-downgrade
 --modify-path
+--no-modify-path
 --remove-path
 --uninstall
 --dry-run
@@ -199,9 +204,12 @@ Requirements:
 - Use HTTPS, literal paths, terminating errors, strict manifest parsing,
   `Get-FileHash`, temporary staging, and transactional replacement with backup.
 - Stop safely if existing executable is locked.
-- `-AddToPath` explicitly updates only User `Path`, records ownership, updates
-  process `PATH` after successful install, and broadcasts environment change when
-  possible.
+- Default installs automatically attempt best-effort User `Path` setup, record
+  ownership, update process `PATH` after successful install, and broadcast
+  environment change when possible. If User `Path` cannot be updated, emit
+  copy-paste fallback instructions and succeed.
+- `-AddToPath` requires User `Path` setup (failing if it cannot be updated).
+  `-NoAddToPath` skips User `Path` edits and prints fallback commands.
 - `-RemovePath` removes only installer-owned dedicated directory.
 - Implement `SupportsShouldProcess`; `-WhatIf` must not download, execute, or
   modify files, PATH, or state.
@@ -214,6 +222,7 @@ Supported parameters:
 -Force
 -AllowDowngrade
 -AddToPath
+-NoAddToPath
 -RemovePath
 -Uninstall
 -WhatIf
@@ -256,14 +265,15 @@ branch. Do not publish directly on tag push.
 5. Manually dispatch release workflow from default branch, passing tag.
 6. Preflight verifies stable tag grammar, annotated tag, target commit, default
    branch ancestry, clean checked-out source, Cargo/tag version match, committed
-   release toolchain, and absence of existing GitHub Release.
+   release toolchain, and absence of existing GitHub Release (including drafts).
 7. Independent native builder jobs check out exact resolved commit, validate,
    build, smoke-test, inspect, and upload one temporary executable each.
 8. Assembly job creates exact seven-file set, produces `SHA256SUMS`, and validates
    all file contract rules.
 9. Draft job attests final assets, creates draft Release for the existing tag,
    uploads all assets once, downloads draft assets fresh through GitHub API,
-   revalidates names and hashes, and smoke-tests downloaded Linux binary. When
+   revalidates names, hashes, and artifact attestations, and smoke-tests the
+   downloaded Linux binary. When
    creating a Release for an existing tag, send `tag_name` only; omit
    `target_commitish` so GitHub does not require workflow-write authorization for
    a tagged commit that predates later workflow fixes.
@@ -292,7 +302,7 @@ Normal CI and release builders run:
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-features --locked
-cargo build --release --locked
+cargo build --release --all-features --locked
 ```
 
 Release checks also cover:

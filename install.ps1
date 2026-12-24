@@ -335,7 +335,7 @@ function Remove-KnownFileQuietly {
 
 function Set-Tls12 {
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     }
     catch {
         throw "Could not configure TLS 1.2 for HTTPS downloads. Check the Windows/.NET TLS configuration. Details: $($_.Exception.Message)"
@@ -1774,14 +1774,10 @@ $installationCommitted = $false
 
 try {
     $tempDirectory = [IO.Path]::GetTempPath()
-    $executableTempPath = New-UniqueFile -Directory $tempDirectory -Prefix 'gitler-download-' -Extension '.exe'
-    [void]$tempFiles.Add($executableTempPath)
     $manifestTempPath = New-UniqueFile -Directory $tempDirectory -Prefix 'gitler-manifest-' -Extension '.txt'
     [void]$tempFiles.Add($manifestTempPath)
 
-    $executableUri = Get-TagDownloadUri -Tag $release.Tag -AssetName $assetName
     $manifestUri = Get-TagDownloadUri -Tag $release.Tag -AssetName $manifestName
-    Invoke-HttpsRequest -Uri $executableUri -OutFile $executableTempPath | Out-Null
     Invoke-HttpsRequest -Uri $manifestUri -OutFile $manifestTempPath | Out-Null
 
     $checksumNames = @($release.ExpectedAssets | Where-Object { $_ -cne 'SHA256SUMS' })
@@ -1791,20 +1787,31 @@ try {
     }
 
     $expectedHash = $manifestHashes[$assetName]
-    $downloadedHash = (Get-FileHash -LiteralPath $executableTempPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-    if ($downloadedHash -cne $expectedHash) {
-        throw "SHA-256 verification failed for '$assetName': expected $expectedHash, got $downloadedHash."
-    }
+    $downloadedHash = $expectedHash
 
     $needsExecutableReplacement = $true
     if ($stateExists) {
         $sameVersion = (Compare-StableVersion -Left $resolvedVersion -Right ([string]$state.InstalledVersion)) -eq 0
-        if ($sameVersion -and $existingHash -cne $downloadedHash -and -not $Force) {
+        if ($sameVersion -and $existingHash -cne $expectedHash -and -not $Force) {
             throw "The same version is already installed but its verified hash differs; use -Force to replace it."
         }
 
-        if ($sameVersion -and $existingHash -ceq $downloadedHash) {
+        if ($sameVersion -and $existingHash -ceq $expectedHash -and -not $Force) {
             $needsExecutableReplacement = $false
+        }
+    }
+
+    $executableTempPath = $null
+    if ($needsExecutableReplacement) {
+        $executableTempPath = New-UniqueFile -Directory $tempDirectory -Prefix 'gitler-download-' -Extension '.exe'
+        [void]$tempFiles.Add($executableTempPath)
+
+        $executableUri = Get-TagDownloadUri -Tag $release.Tag -AssetName $assetName
+        Invoke-HttpsRequest -Uri $executableUri -OutFile $executableTempPath | Out-Null
+
+        $downloadedHash = (Get-FileHash -LiteralPath $executableTempPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($downloadedHash -cne $expectedHash) {
+            throw "SHA-256 verification failed for '$assetName': expected $expectedHash, got $downloadedHash."
         }
     }
 
@@ -1812,10 +1819,6 @@ try {
     $pathSetupFailureReason = $null
     $pathPlan = Get-PathPlan -InstallDirectory $normalizedInstallDirectory -StatePathAdded $statePathAdded -ForAdd ([bool]$shouldAddToPath) -ForRemove ([bool]$RemovePath)
     $newState = New-StateObject -VersionWithoutTag $resolvedVersion -AssetName $assetName -Sha256 $downloadedHash -PathAdded ([bool]$pathPlan.DesiredOwnership) -InstallDirectory $normalizedInstallDirectory
-
-    if (-not $needsExecutableReplacement) {
-        Assert-StagedExecutable -ExecutablePath $executableTempPath -ExpectedVersion $resolvedVersion
-    }
 
     if (-not $needsExecutableReplacement -and -not $pathPlan.Changed -and $pathPlan.ProcessAction -eq 'None' -and ([bool]$pathPlan.DesiredOwnership -eq [bool]$state.PathAdded)) {
         Write-Output "gitler v$resolvedVersion is already installed at '$destinationPath'; verified hash matches, so no changes were made."

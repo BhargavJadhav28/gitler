@@ -7,13 +7,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: Check (${{ matrix.os }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
@@ -21,18 +26,34 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read pinned release toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          if [[ ! "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "rust-toolchain.toml channel must be exact MAJOR.MINOR.PATCH: $channel" >&2
+            exit 1
+          fi
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned release toolchain
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
-          toolchain: 1.97.1
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: clippy,rustfmt
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Verify committed release toolchain
         shell: bash
         run: |
           set -euo pipefail
-          grep -Fqx 'channel = "1.97.1"' rust-toolchain.toml
+          expected="${{ steps.toolchain.outputs.channel }}"
           rustc --version
+          rustc --version | grep -Fq "rustc $expected "
 
       - name: Check formatting
         run: cargo fmt --check
@@ -78,8 +99,15 @@ jobs:
             exit 1
           }
 
+          $cargoToml = Get-Content -LiteralPath (Join-Path $PWD 'Cargo.toml') -Raw
+          $packageSection = if ($cargoToml -match '(?ms)^\[package\]\s*(.*?)(?:^\[|\z)') { $Matches[1] } else { throw 'Missing [package] section in Cargo.toml.' }
+          if ($packageSection -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+            throw 'Could not parse package version from Cargo.toml.'
+          }
+          $packageTag = 'v' + $Matches[1]
+
           $installDir = Join-Path $env:RUNNER_TEMP ('gitler-installer-whatif-' + [guid]::NewGuid().ToString('N'))
-          & $installer -Version v0.1.3 -InstallDir $installDir -WhatIf
+          & $installer -Version $packageTag -InstallDir $installDir -WhatIf
           if (Test-Path -LiteralPath $installDir) {
             throw "-WhatIf created install directory '$installDir'."
           }
@@ -112,14 +140,22 @@ jobs:
             exit 1
           }
 
+          $cargoToml = Get-Content -LiteralPath (Join-Path $PWD 'Cargo.toml') -Raw
+          $packageSection = if ($cargoToml -match '(?ms)^\[package\]\s*(.*?)(?:^\[|\z)') { $Matches[1] } else { throw 'Missing [package] section in Cargo.toml.' }
+          if ($packageSection -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
+            throw 'Could not parse package version from Cargo.toml.'
+          }
+          $packageTag = 'v' + $Matches[1]
+
           $installDir = Join-Path $env:RUNNER_TEMP ('gitler-installer-ps51-whatif-' + [guid]::NewGuid().ToString('N'))
-          & $installer -Version v0.1.3 -InstallDir $installDir -WhatIf
+          & $installer -Version $packageTag -InstallDir $installDir -WhatIf
           if (Test-Path -LiteralPath $installDir) {
             throw "PowerShell 5.1 -WhatIf created install directory '$installDir'."
           }
 
   msrv:
     name: MSRV (Rust 1.88)
+    timeout-minutes: 20
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -131,19 +167,19 @@ jobs:
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
           toolchain: 1.88.0
-          components: clippy,rustfmt
 
-      - name: Check MSRV formatting
-        run: cargo +1.88.0 fmt --check
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      - name: Check MSRV Clippy
-        run: cargo +1.88.0 clippy --all-targets --all-features --locked -- -D warnings
+      - name: Check MSRV compilation
+        run: cargo +1.88.0 check --all-targets --all-features --locked
 
       - name: Run MSRV tests
         run: cargo +1.88.0 test --all-features --locked
 
   release-surface:
     name: Validate release scripts
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -158,6 +194,7 @@ jobs:
           shellcheck install.sh scripts/release/*.sh tests/installers/*.sh
           bash tests/installers/test-manifests.sh
           bash tests/installers/test-install-sh.sh
+          git diff --check
 
       - name: Parse workflow YAML
         run: ruby -e "require 'yaml'; YAML.load_file('.github/workflows/ci.yml'); YAML.load_file('.github/workflows/release.yml')"
