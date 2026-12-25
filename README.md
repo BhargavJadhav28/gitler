@@ -1,14 +1,34 @@
 # gitler
 
+[![CI](https://github.com/BhargavJadhav28/gitler/actions/workflows/ci.yml/badge.svg)](https://github.com/BhargavJadhav28/gitler/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/BhargavJadhav28/gitler)](https://github.com/BhargavJadhav28/gitler/releases/latest)
+[![MSRV](https://img.shields.io/badge/MSRV-Rust%201.88%2B-orange)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+
 Fast, private file drops between devices on the same local network.
 `gitler` discovers receivers over mDNS and streams files over encrypted QUIC
 with TLS 1.3 certificate pinning and BLAKE3 integrity verification.
 
-- **Zero-config discovery:** automatic LAN discovery via mDNS (`_gitler._udp.local.`), with fast early-exit matching on `--to` and direct `--addr` + `--fingerprint` bypass when multicast is blocked.
+[Install](#install) · [Usage](#usage) · [Command reference](#command-reference) · [Security](#security) · [Development](#development) · [Changelog](CHANGELOG.md)
+
+### Highlights
+
+- **Zero-config LAN discovery:** automatic mDNS (`_gitler._udp.local.`) with fast early-exit `--to` matching and direct `--addr` + `--fingerprint` bypass when multicast is blocked.
 - **High-throughput QUIC v3 engine (`gitler/3`):** tuned UDP buffers, concurrent large-file streams, persistent small-file batching, streamed manifests (up to 1,000,000 files), and a zero-copy BLAKE3 pipeline.
-- **Adaptive TUI & terminal UX:** fullscreen `gitler receive` cockpit with cancellation-safe approval queue, virtualized manifest inspector (up to 1,000,000 files), concurrent transfer tracking, session history, throughput sparkline (`d`), sanitized log drawer (`l`), grouped 64-hex fingerprint modal (`f`), opt-in OSC 52 direct-connect copy (`c`), and permanent exit receipts. `gitler send` offers a live streaming mDNS peer radar with fingerprint-keyed stable focus and delayed single-line progress (suppressed for `< 200ms` LAN transfers), plus `gitler peers --watch`.
-- **Safe by default:** interactive transfer approval, human-readable per-file & per-transfer size limits, atomic `.part` staging without overwriting existing files, symlink confinement, and ANSI/bidi/control/invisible terminal sanitization.
-- **Single native binary:** zero runtime dependencies, with `--json`, `--quiet`, `--plain`, `--ascii`, `--dry-run`, and `gitler doctor`. Build with `--no-default-features` to drop optional TUI dependencies.
+- **Modern adaptive TUI & CLI UX:** fullscreen `gitler receive` cockpit (virtualized manifest inspector, transition-safe approval queue, concurrent transfers, sparkline details, log drawer, 64-hex fingerprint modal, OSC 52 copy), live streaming `gitler send` peer radar with flicker-free delayed inline progress, and `gitler peers --watch`.
+- **Safe by default:** explicit transfer approval, human-readable per-file & per-transfer size limits, atomic `.part` staging without overwriting existing files, symlink confinement, and strict ANSI/bidi/control/invisible terminal sanitization.
+- **Single native binary:** zero runtime dependencies, with `--json`, `--quiet`, `--plain`, `--ascii`, `--dry-run`, `gitler doctor`, and `--no-default-features` for minimal non-TUI builds.
+
+### Contents
+
+- [Supported platforms](#supported-platforms)
+- [Install](#install) — [Quick install](#quick-install) · [Inspect first](#inspect-first) · [Exact version](#install-an-exact-version) · [PATH options](#path-options) · [Uninstall](#uninstall)
+- [Usage](#usage) — [Quick start](#quick-start) · [Interactive TUI controls](#interactive-tui-controls) · [Preview & direct connect](#preview--direct-connect-without-mdns) · [Limits & scripting](#limits-unattended-mode-and-scripting) · [Local diagnostics](#local-diagnostics)
+- [Command reference](#command-reference)
+- [Troubleshooting](#troubleshooting)
+- [Security](#security) — [Verify release downloads](#verify-release-downloads)
+- [Development](#development) — [Prerequisites](#prerequisites) · [Build & install](#build--install-from-source) · [Run locally](#run-locally-end-to-end-with-cargo-run) · [Test, lint & docs](#test-lint-docs--packaging) · [Benchmarks](#benchmarks) · [Repository layout](#repository-layout)
+- [License](#license)
 
 ## Supported platforms
 
@@ -191,15 +211,16 @@ finish directly with a clean permanent receipt and no transient flicker.
 
 | View | Keybindings |
 | --- | --- |
-| `gitler receive` cockpit | `a` accept, `n`/`x`/`Esc` decline, `Enter` advance after sender disconnect, `/` filter manifest, `s` cycle sort (`original` / `size desc` / `path asc`), `j`/`k`/`↑`/`↓` scroll, `←`/`→` pan selected path horizontally, `p` expand full sanitized path modal, `d` toggle throughput sparkline details, `l` toggle sanitized log drawer, `f` grouped 64-hex fingerprint modal, `i` cycle local IPv4, `c` copy direct-connect command (OSC 52), `?` help, `q`/`Ctrl+C` graceful shutdown |
+| `gitler receive` cockpit | `a` accept all files in focused transfer, `n`/`x`/`Esc` decline, `Enter` advance approval barrier (after disconnect or before next queued request), `/` filter manifest, `s` cycle sort (`original` / `size desc` / `path asc`), `j`/`k`/`↑`/`↓` scroll, `←`/`→` pan selected path horizontally, `p` scrollable full sanitized path modal, `d` toggle throughput sparkline details, `l` toggle sanitized log drawer, `f` grouped 64-hex fingerprint modal, `i` cycle local IPv4, `c` copy direct-connect command (OSC 52), `?` help, `q`/`Ctrl+C` graceful shutdown |
 | `gitler send` peer radar | `↑`/`↓`/`j`/`k` move focus, `/` filter, `f` fingerprint modal, `r` rescan, `Enter` select, `q`/`Esc`/`Ctrl+C` cancel |
 | `gitler peers --watch` | `↑`/`↓`/`j`/`k` move focus, `/` filter, `f` fingerprint modal, `q`/`Esc`/`Ctrl+C` quit |
 
 Note: the fullscreen receiver cockpit displays a deterministic 3×6 fingerprint
 sigil and 2-word callsign as a **human recognition aid** only. They are never a
 substitute for comparing the full 64-hex SHA-256 fingerprint (press `f` or pass
-`--fingerprint`). Connection trust labels reflect exact provenance:
-`Encrypted · Discovery fingerprint matched` vs `Encrypted · Pinned fingerprint`.
+`--fingerprint`). Trust provenance labels distinguish each state explicitly:
+`Discovered via mDNS` (pre-transfer radar), `Encrypted · Discovery fingerprint matched`,
+and `Encrypted · Pinned fingerprint`.
 
 ### Preview & direct connect (without mDNS)
 
@@ -255,7 +276,9 @@ Checks `gitler` version, protocol (`v3 / gitler/3`), granted UDP `SO_RCVBUF` /
 discovery), route-based local IPv4 address candidates, and firewall port
 requirements.
 
-### Command reference
+---
+
+## Command reference
 
 Global flags: `-v` / `-vv` (verbose logging), `--plain` (disable dynamic TUI / force static text; env: `GITLER_PLAIN=1`), `--ascii` (pure ASCII glyphs).
 
@@ -318,11 +341,12 @@ Report vulnerabilities through [`SECURITY.md`](SECURITY.md).
 
 ---
 
-## Development (Build, Run, Test & Benchmark Locally)
+## Development
 
 ### Prerequisites
 
 - **Rust 1.88+** (MSRV `1.88`). If you use `rustup`, the pinned development toolchain in [`rust-toolchain.toml`](rust-toolchain.toml) (`clippy` and `rustfmt` included) is picked up automatically.
+- **Python 3** (Unix only): required to run the real-PTY interactive TUI tests (`tests/pty_tui.rs`).
 - Optional for installer checks on Unix: `bash`, `sh`, and `shellcheck`.
 
 Clone the repository:
@@ -349,7 +373,7 @@ cargo install --path . --locked
 ```
 
 Cargo features:
-- `tui` (default): enables Ratatui `0.30` / Crossterm `0.29` fullscreen cockpits, live peer radar, `peers --watch`, delayed single-line inline progress, and ANSI/box-drawing static cards.
+- `tui` (default): enables Ratatui `0.30` / Crossterm `0.29` fullscreen cockpits, live peer radar, `peers --watch`, delayed single-line inline progress, and adaptive borderless static views.
 - `--no-default-features`: keeps the core library, JSON/NDJSON machine output, plain CLI fallbacks, and line-oriented approval without pulling in TUI crates.
 
 ### Run locally end-to-end with `cargo run`
@@ -380,9 +404,11 @@ cargo run --release -- send ./README.md --addr 127.0.0.1:<PORT> --fingerprint <6
 # Formatting & Clippy (zero warnings allowed)
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo clippy --all-targets --no-default-features --locked -- -D warnings
 
 # Run the entire Rust test suite (unit, integration, adversarial, CLI E2E, and PTY TUI tests)
 cargo test --all-features --locked
+cargo test --no-default-features --locked
 
 # Run only unit tests or specific integration suites
 cargo test --lib --locked
@@ -443,7 +469,7 @@ src/
   ui/
     mod.rs                   # Always-on core vs `feature = "tui"` module boundary
     policy.rs                # Orthogonal 3-axis `RuntimePolicy` & env/TTY detection
-    sanitize.rs              # Plain & inspection-marker (`[esc]`/`[bidi]`/`[ctrl]`/`[zw]`) sanitizer
+    sanitize.rs              # Plain & inspection-marker (`[ESC]`/`[U+XXXX]`) sanitizer
     identity.rs              # Short ID, callsign, sigil crest, grouped fingerprint, `TrustCopy`
     telemetry.rs             # Unit formatters & `tui`-gated EWMA/ETA/sparkline tracker
     tracing_sink.rs          # Single-subscriber `LogRouter` (stderr vs bounded `LogBuffer`)
