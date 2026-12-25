@@ -8,7 +8,12 @@ use clap::{
     ArgAction, Parser, Subcommand,
 };
 
-use crate::transfer::{DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE};
+use crate::{
+    discovery::MAX_BROWSE_DURATION,
+    transfer::{DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE},
+};
+
+const MAX_TIMEOUT_SECS: u64 = MAX_BROWSE_DURATION.as_secs();
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +32,14 @@ pub(crate) struct Cli {
     #[arg(short, long, action = ArgAction::Count, global = true)]
     pub(crate) verbose: u8,
 
+    /// Force static plain-text output without dynamic TUI rendering.
+    #[arg(long, global = true)]
+    pub(crate) plain: bool,
+
+    /// Use pure ASCII glyphs instead of Unicode box-drawing and icons.
+    #[arg(long, global = true)]
+    pub(crate) ascii: bool,
+
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -35,9 +48,13 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Discover receivers on the local network.
     Peers {
-        /// Number of seconds to scan.
-        #[arg(short, long, default_value_t = 3)]
+        /// Number of seconds to scan (0..=86400).
+        #[arg(short, long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(0..=MAX_TIMEOUT_SECS))]
         timeout: u64,
+
+        /// Watch local network receivers continuously in a fullscreen monitor.
+        #[arg(short, long, conflicts_with = "json")]
+        watch: bool,
 
         /// Emit discovered peers as JSON.
         #[arg(long)]
@@ -97,8 +114,8 @@ pub(crate) enum Command {
         #[arg(short, long)]
         to: Option<String>,
 
-        /// Number of seconds to scan for receivers.
-        #[arg(long, default_value_t = 3)]
+        /// Number of seconds to scan for receivers (0..=86400).
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(0..=MAX_TIMEOUT_SECS))]
         timeout: u64,
 
         /// Validate inputs and print the manifest summary without connecting or using mDNS.
@@ -239,10 +256,13 @@ mod tests {
     fn cli_should_parse_peers_with_default_timeout() {
         let cli = Cli::try_parse_from(["gitler", "peers"]).unwrap();
         assert_eq!(cli.verbose, 0);
+        assert!(!cli.plain);
+        assert!(!cli.ascii);
         assert!(matches!(
             cli.command,
             Command::Peers {
                 timeout: 3,
+                watch: false,
                 json: false
             }
         ));
@@ -257,9 +277,42 @@ mod tests {
             cli.command,
             Command::Peers {
                 timeout: 10,
+                watch: false,
                 json: true
             }
         ));
+    }
+
+    #[test]
+    fn cli_should_parse_global_plain_ascii_and_peers_watch() {
+        let cli =
+            Cli::try_parse_from(["gitler", "--plain", "--ascii", "peers", "--watch"]).unwrap();
+        assert!(cli.plain);
+        assert!(cli.ascii);
+        assert!(matches!(
+            cli.command,
+            Command::Peers {
+                timeout: 3,
+                watch: true,
+                json: false
+            }
+        ));
+
+        let short = Cli::try_parse_from(["gitler", "peers", "-w"]).unwrap();
+        assert!(matches!(
+            short.command,
+            Command::Peers {
+                timeout: 3,
+                watch: true,
+                json: false
+            }
+        ));
+
+        let after_subcmd = Cli::try_parse_from(["gitler", "doctor", "--plain", "--ascii"]).unwrap();
+        assert!(after_subcmd.plain);
+        assert!(after_subcmd.ascii);
+
+        assert!(Cli::try_parse_from(["gitler", "peers", "--watch", "--json"]).is_err());
     }
 
     #[test]
@@ -435,5 +488,50 @@ mod tests {
     #[test]
     fn cli_should_reject_send_without_paths() {
         assert!(Cli::try_parse_from(["gitler", "send"]).is_err());
+    }
+
+    #[test]
+    fn cli_should_accept_timeout_bounds_and_reject_overflow() {
+        let peers_zero = Cli::try_parse_from(["gitler", "peers", "--timeout", "0"]).unwrap();
+        assert!(matches!(
+            peers_zero.command,
+            Command::Peers { timeout: 0, .. }
+        ));
+        let peers_max = Cli::try_parse_from(["gitler", "peers", "--timeout", "86400"]).unwrap();
+        assert!(matches!(
+            peers_max.command,
+            Command::Peers {
+                timeout: 86_400,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["gitler", "peers", "--timeout", "86401"]).is_err());
+        assert!(
+            Cli::try_parse_from(["gitler", "peers", "--timeout", "18446744073709551615"]).is_err()
+        );
+
+        let send_zero = Cli::try_parse_from(["gitler", "send", "a.txt", "--timeout", "0"]).unwrap();
+        assert!(matches!(
+            send_zero.command,
+            Command::Send { timeout: 0, .. }
+        ));
+        let send_max =
+            Cli::try_parse_from(["gitler", "send", "a.txt", "--timeout", "86400"]).unwrap();
+        assert!(matches!(
+            send_max.command,
+            Command::Send {
+                timeout: 86_400,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["gitler", "send", "a.txt", "--timeout", "86401"]).is_err());
+        assert!(Cli::try_parse_from([
+            "gitler",
+            "send",
+            "a.txt",
+            "--timeout",
+            "18446744073709551615"
+        ])
+        .is_err());
     }
 }

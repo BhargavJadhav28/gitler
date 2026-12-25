@@ -1,13 +1,14 @@
 //! Local-network receiver discovery and advertisement via mDNS.
 
 use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    collections::{BTreeSet, HashMap},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     time::Duration,
 };
 
 use mdns_sd::{DaemonEvent, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::{
+    sync::mpsc,
     task::JoinHandle,
     time::{timeout, Instant},
 };
@@ -20,6 +21,7 @@ pub const SERVICE_TYPE: &str = "_gitler._udp.local.";
 
 const SELECTOR_SETTLE_WINDOW: Duration = Duration::from_millis(200);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const MAX_BROWSE_DURATION: Duration = Duration::from_secs(86_400);
 
 /// A verified receiver discovered on the local network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,8 @@ impl Drop for Advertisement {
 
 /// Browses the local network for compatible `gitler` receivers until `duration` elapses.
 ///
+/// Durations larger than 24 hours are clamped to prevent monotonic clock overflow.
+///
 /// # Errors
 ///
 /// Returns [`DiscoveryError::Mdns`] if starting the browse or receiving daemon errors fails.
@@ -163,6 +167,7 @@ pub async fn discover_peers(duration: Duration) -> Result<Vec<Peer>, DiscoveryEr
 /// - On an exact 12-hex-character `id` match, discovery returns immediately.
 /// - On a name substring or ID prefix match, the remaining wait is clamped to a short 200 ms
 ///   settle window so ambiguous matches are still detected.
+/// - Durations larger than 24 hours are clamped to prevent monotonic clock overflow.
 ///
 /// # Errors
 ///
@@ -181,7 +186,7 @@ pub async fn discover_peers_fast(
         .as_deref()
         .is_some_and(|q| q.len() == 12 && q.bytes().all(|b| b.is_ascii_hexdigit()));
     let mut settle_clamped = false;
-    let mut deadline = Instant::now() + duration;
+    let mut deadline = deadline_after(Instant::now(), duration);
     let mut peers = HashMap::<[u8; 32], Peer>::new();
 
     loop {
@@ -217,7 +222,8 @@ pub async fn discover_peers_fast(
                         break;
                     }
                     if !settle_clamped && peer_matches_selector(&peer, query) {
-                        deadline = deadline.min(Instant::now() + SELECTOR_SETTLE_WINDOW);
+                        deadline =
+                            deadline.min(deadline_after(Instant::now(), SELECTOR_SETTLE_WINDOW));
                         settle_clamped = true;
                     }
                 }
@@ -238,9 +244,311 @@ pub async fn discover_peers_fast(
     Ok(peers)
 }
 
+fn deadline_after(now: Instant, duration: Duration) -> Instant {
+    now.checked_add(duration.min(MAX_BROWSE_DURATION))
+        .unwrap_or(now)
+}
+
 fn peer_matches_selector(peer: &Peer, lowercase_query: &str) -> bool {
     peer.name.to_lowercase().contains(lowercase_query)
         || peer.id.to_lowercase().starts_with(lowercase_query)
+}
+
+/// Events emitted by a streaming [`PeerBrowser`] session.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryEvent {
+    /// First time this 32-byte certificate fingerprint became active on the network.
+    PeerUp(Peer),
+    /// An already-active fingerprint resolved with an updated name or preferred address.
+    PeerUpdated(Peer),
+    /// The last active mDNS service instance for this fingerprint was removed.
+    PeerDown {
+        /// SHA-256 fingerprint of the receiver that went offline.
+        fingerprint: [u8; 32],
+        /// Short hexadecimal identifier derived from the first 6 bytes of `fingerprint`.
+        id: String,
+    },
+    /// A non-fatal mDNS daemon or browse error occurred.
+    Error(String),
+}
+
+/// Streaming mDNS browser handle that yields [`DiscoveryEvent`] updates.
+pub struct PeerBrowser {
+    daemon: Option<ServiceDaemon>,
+    task: JoinHandle<()>,
+    events: mpsc::UnboundedReceiver<DiscoveryEvent>,
+}
+
+impl PeerBrowser {
+    /// Starts a streaming mDNS browser for compatible `gitler` receivers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError::Mdns`] if the mDNS daemon cannot be started or subscribed to
+    /// [`SERVICE_TYPE`] browse/monitor events.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside an active Tokio runtime.
+    pub fn start() -> Result<Self, DiscoveryError> {
+        let daemon = ServiceDaemon::new().map_err(mdns_error)?;
+        let mut guard = DaemonGuard(Some(daemon));
+        let browse_events = guard.daemon()?.browse(SERVICE_TYPE).map_err(mdns_error)?;
+        let monitor = guard.daemon()?.monitor().map_err(mdns_error)?;
+        let daemon = guard.take();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut catalogue = PeerCatalogue::default();
+            loop {
+                tokio::select! {
+                    () = tx.closed() => break,
+                    event = browse_events.recv_async() => match event {
+                        Ok(ServiceEvent::ServiceResolved(service)) => {
+                            if let Some(peer) = parse_peer(&service) {
+                                let fullname = service.get_fullname().to_owned();
+                                for out in catalogue.on_resolved(fullname, peer).into_iter().flatten() {
+                                    if tx.send(out).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                            if let Some(out) = catalogue.on_removed(&fullname) {
+                                if tx.send(out).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let _ = tx.send(DiscoveryEvent::Error(error.to_string()));
+                            break;
+                        }
+                    },
+                    event = monitor.recv_async() => match event {
+                        Ok(DaemonEvent::Error(error)) => {
+                            let message = error.to_string();
+                            warn!(error = %message, "mDNS browse error");
+                            if tx.send(DiscoveryEvent::Error(message)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let _ = tx.send(DiscoveryEvent::Error(error.to_string()));
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        Ok(Self {
+            daemon,
+            task,
+            events: rx,
+        })
+    }
+
+    /// Receives the next discovery event from the background mDNS browser.
+    ///
+    /// Returns `None` after the browser is shut down (once any queued events are drained) or if
+    /// its background task terminates.
+    pub async fn recv(&mut self) -> Option<DiscoveryEvent> {
+        self.events.recv().await
+    }
+
+    /// Stops the background browse task and triggers non-blocking daemon shutdown.
+    ///
+    /// Calling this method more than once is a safe no-op.
+    pub fn shutdown(&mut self) {
+        self.events.close();
+        self.task.abort();
+        if let Some(daemon) = self.daemon.take() {
+            spawn_stop_and_shutdown(daemon);
+        }
+    }
+}
+
+impl Drop for PeerBrowser {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Starts a streaming mDNS browser for compatible `gitler` receivers.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::Mdns`] if the mDNS daemon cannot be started or subscribed to
+/// [`SERVICE_TYPE`] browse/monitor events.
+///
+/// # Panics
+///
+/// Panics if called outside an active Tokio runtime.
+pub fn browse_peers() -> Result<PeerBrowser, DiscoveryError> {
+    PeerBrowser::start()
+}
+
+struct FingerprintEntry {
+    instances: HashMap<String, Peer>,
+    preferred: Peer,
+}
+
+/// Pure multi-instance peer state machine tracking active mDNS records by fullname and fingerprint.
+#[derive(Default)]
+struct PeerCatalogue {
+    instances_by_fullname: HashMap<String, [u8; 32]>,
+    peers_by_fingerprint: HashMap<[u8; 32], FingerprintEntry>,
+}
+
+impl PeerCatalogue {
+    fn on_resolved(&mut self, fullname: String, peer: Peer) -> [Option<DiscoveryEvent>; 2] {
+        let fingerprint = peer.fingerprint;
+        let mut detached_event = None;
+        let mut needs_fullname_insert = true;
+
+        if let Some(previous_fingerprint) = self.instances_by_fullname.get(&fullname).copied() {
+            if previous_fingerprint == fingerprint {
+                needs_fullname_insert = false;
+            } else {
+                // Reused instance name now belongs to a different fingerprint; detach the old one
+                // first so its peer state (or PeerDown) is never lost.
+                self.instances_by_fullname.remove(&fullname);
+                detached_event = self.remove_from_fingerprint(&fullname, previous_fingerprint);
+            }
+        }
+
+        if needs_fullname_insert {
+            self.instances_by_fullname
+                .insert(fullname.clone(), fingerprint);
+        }
+
+        let peer_event = match self.peers_by_fingerprint.get_mut(&fingerprint) {
+            Some(entry) => {
+                entry.instances.insert(fullname, peer);
+                select_preferred(&entry.instances).and_then(|new_preferred| {
+                    if *new_preferred != entry.preferred {
+                        let updated = new_preferred.clone();
+                        entry.preferred = updated.clone();
+                        Some(DiscoveryEvent::PeerUpdated(updated))
+                    } else {
+                        None
+                    }
+                })
+            }
+            None => {
+                let event = DiscoveryEvent::PeerUp(peer.clone());
+                let instances = HashMap::from([(fullname, peer.clone())]);
+                self.peers_by_fingerprint.insert(
+                    fingerprint,
+                    FingerprintEntry {
+                        instances,
+                        preferred: peer,
+                    },
+                );
+                Some(event)
+            }
+        };
+
+        [detached_event, peer_event]
+    }
+
+    fn on_removed(&mut self, fullname: &str) -> Option<DiscoveryEvent> {
+        let fingerprint = self.instances_by_fullname.remove(fullname)?;
+        self.remove_from_fingerprint(fullname, fingerprint)
+    }
+
+    fn remove_from_fingerprint(
+        &mut self,
+        fullname: &str,
+        fingerprint: [u8; 32],
+    ) -> Option<DiscoveryEvent> {
+        let should_remove_fp = {
+            let entry = self.peers_by_fingerprint.get_mut(&fingerprint)?;
+            entry.instances.remove(fullname);
+            entry.instances.is_empty()
+        };
+
+        if should_remove_fp {
+            let entry = self.peers_by_fingerprint.remove(&fingerprint)?;
+            return Some(DiscoveryEvent::PeerDown {
+                fingerprint,
+                id: entry.preferred.id,
+            });
+        }
+
+        let entry = self.peers_by_fingerprint.get_mut(&fingerprint)?;
+        let new_preferred = select_preferred(&entry.instances)?;
+        if *new_preferred != entry.preferred {
+            let updated = new_preferred.clone();
+            entry.preferred = updated.clone();
+            return Some(DiscoveryEvent::PeerUpdated(updated));
+        }
+        None
+    }
+}
+
+fn select_preferred(instances: &HashMap<String, Peer>) -> Option<&Peer> {
+    instances
+        .iter()
+        .min_by_key(|(fullname, peer)| {
+            (
+                socket_addr_rank(peer.address),
+                peer.address,
+                fullname.as_str(),
+            )
+        })
+        .map(|(_, peer)| peer)
+}
+
+fn socket_addr_rank(address: SocketAddr) -> u8 {
+    match address.ip() {
+        IpAddr::V4(ip) => ipv4_rank(ip),
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() {
+                4
+            } else if ip.is_unicast_link_local() {
+                3
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// Probes route-based local IPv4 address candidates for LAN connectivity.
+///
+/// Connects ephemeral UDP sockets (without sending packets) to representative destinations,
+/// filters out loopback, unspecified, and multicast addresses, deduplicates the results, and sorts
+/// them by `(ipv4_rank, address)` so preferred LAN interfaces appear first.
+pub fn local_ipv4_candidates() -> Vec<Ipv4Addr> {
+    const TARGETS: [&str; 4] = [
+        "192.0.2.1:80",
+        "10.0.0.1:80",
+        "192.168.1.1:80",
+        "172.16.0.1:80",
+    ];
+    let mut found = BTreeSet::new();
+    for target in TARGETS {
+        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            if socket.connect(target).is_ok() {
+                if let Ok(addr) = socket.local_addr() {
+                    if let IpAddr::V4(ip) = addr.ip() {
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                            found.insert(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<Ipv4Addr> = found.into_iter().collect();
+    candidates.sort_by_key(|ip| (ipv4_rank(*ip), *ip));
+    candidates
 }
 
 /// Returns the local machine hostname, falling back to `"gitler-device"` when unavailable.
@@ -380,13 +688,22 @@ impl Drop for DaemonGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
     use mdns_sd::{ResolvedService, ServiceInfo};
+    use tokio::time::{timeout, Instant};
 
     use crate::protocol::VERSION;
 
-    use super::{instance_name, parse_peer, peer_matches_selector, Peer, SERVICE_TYPE};
+    use super::{
+        browse_peers, deadline_after, instance_name, ipv4_rank, local_ipv4_candidates, parse_peer,
+        peer_matches_selector, Advertisement, DiscoveryError, DiscoveryEvent, Peer, PeerBrowser,
+        PeerCatalogue, MAX_BROWSE_DURATION, SERVICE_TYPE,
+    };
 
     fn resolved_service(
         properties: HashMap<String, String>,
@@ -410,6 +727,14 @@ mod tests {
             ("name".to_owned(), "workstation".to_owned()),
             ("fingerprint".to_owned(), hex::encode(fingerprint)),
         ])
+    }
+
+    #[test]
+    fn deadline_after_should_clamp_duration_max_without_panicking() {
+        let now = Instant::now();
+        let deadline = deadline_after(now, Duration::MAX);
+        assert!(deadline >= now);
+        assert!(deadline.saturating_duration_since(now) <= MAX_BROWSE_DURATION);
     }
 
     #[test]
@@ -510,10 +835,6 @@ mod tests {
 
     #[test]
     fn publish_should_reject_empty_or_oversized_name() {
-        use std::net::Ipv4Addr;
-
-        use super::{Advertisement, DiscoveryError};
-
         assert!(matches!(
             Advertisement::publish("", 4242, [1_u8; 32], Ipv4Addr::LOCALHOST),
             Err(DiscoveryError::InvalidName)
@@ -523,5 +844,227 @@ mod tests {
             Advertisement::publish(&too_long, 4242, [1_u8; 32], Ipv4Addr::LOCALHOST),
             Err(DiscoveryError::InvalidName)
         ));
+    }
+
+    fn make_peer(
+        fingerprint: [u8; 32],
+        name: &str,
+        address: &str,
+    ) -> Result<Peer, Box<dyn std::error::Error>> {
+        Ok(Peer {
+            id: hex::encode(&fingerprint[..6]),
+            name: name.to_owned(),
+            address: address.parse::<SocketAddr>()?,
+            fingerprint,
+        })
+    }
+
+    #[test]
+    fn catalogue_multi_instance_should_emit_up_update_and_down_on_last_removal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let fp = [0xAA_u8; 32];
+        let id = hex::encode(&fp[..6]);
+        let docker_peer = make_peer(fp, "laptop", "172.17.0.1:4242")?;
+        let lan_peer = make_peer(fp, "laptop", "192.168.1.20:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        let first = catalogue.on_resolved("inst-a._gitler._udp.local.".to_owned(), docker_peer);
+        assert_eq!(
+            first,
+            [
+                None,
+                Some(DiscoveryEvent::PeerUp(make_peer(
+                    fp,
+                    "laptop",
+                    "172.17.0.1:4242"
+                )?))
+            ]
+        );
+
+        let second =
+            catalogue.on_resolved("inst-b._gitler._udp.local.".to_owned(), lan_peer.clone());
+        assert_eq!(second, [None, Some(DiscoveryEvent::PeerUpdated(lan_peer))]);
+
+        // Removing the higher-rank instance falls back to the remaining instance without PeerDown.
+        let after_remove_lan = catalogue.on_removed("inst-b._gitler._udp.local.");
+        assert_eq!(
+            after_remove_lan,
+            Some(DiscoveryEvent::PeerUpdated(make_peer(
+                fp,
+                "laptop",
+                "172.17.0.1:4242"
+            )?))
+        );
+
+        let after_remove_last = catalogue.on_removed("inst-a._gitler._udp.local.");
+        assert_eq!(
+            after_remove_last,
+            Some(DiscoveryEvent::PeerDown {
+                fingerprint: fp,
+                id
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_ignore_worse_ranked_second_instance_and_non_preferred_removal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let fp = [0xBB_u8; 32];
+        let lan_peer = make_peer(fp, "desktop", "192.168.1.10:4242")?;
+        let docker_peer = make_peer(fp, "desktop", "172.17.0.1:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        assert_eq!(
+            catalogue.on_resolved("inst-a._gitler._udp.local.".to_owned(), lan_peer.clone()),
+            [None, Some(DiscoveryEvent::PeerUp(lan_peer))]
+        );
+        assert_eq!(
+            catalogue.on_resolved("inst-b._gitler._udp.local.".to_owned(), docker_peer),
+            [None, None]
+        );
+        assert_eq!(catalogue.on_removed("inst-b._gitler._udp.local."), None);
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_deduplicate_identical_resolution() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fp = [0x11_u8; 32];
+        let peer = make_peer(fp, "studio", "10.0.0.5:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        assert_eq!(
+            catalogue.on_resolved("studio._gitler._udp.local.".to_owned(), peer.clone()),
+            [None, Some(DiscoveryEvent::PeerUp(peer.clone()))]
+        );
+        assert_eq!(
+            catalogue.on_resolved("studio._gitler._udp.local.".to_owned(), peer),
+            [None, None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_emit_updated_when_instance_name_changes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let fp = [0x22_u8; 32];
+        let initial = make_peer(fp, "old-name", "192.168.1.50:4242")?;
+        let renamed = make_peer(fp, "new-name", "192.168.1.50:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        assert_eq!(
+            catalogue.on_resolved("node._gitler._udp.local.".to_owned(), initial),
+            [
+                None,
+                Some(DiscoveryEvent::PeerUp(make_peer(
+                    fp,
+                    "old-name",
+                    "192.168.1.50:4242"
+                )?))
+            ]
+        );
+        assert_eq!(
+            catalogue.on_resolved("node._gitler._udp.local.".to_owned(), renamed.clone()),
+            [None, Some(DiscoveryEvent::PeerUpdated(renamed))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_emit_down_and_up_when_fullname_reused_for_new_fingerprint(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let old_fp = [0x33_u8; 32];
+        let old_id = hex::encode(&old_fp[..6]);
+        let new_fp = [0x44_u8; 32];
+        let old_peer = make_peer(old_fp, "shared", "192.168.1.30:4242")?;
+        let new_peer = make_peer(new_fp, "shared", "192.168.1.31:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        catalogue.on_resolved("shared._gitler._udp.local.".to_owned(), old_peer);
+        let events =
+            catalogue.on_resolved("shared._gitler._udp.local.".to_owned(), new_peer.clone());
+
+        assert_eq!(
+            events,
+            [
+                Some(DiscoveryEvent::PeerDown {
+                    fingerprint: old_fp,
+                    id: old_id,
+                }),
+                Some(DiscoveryEvent::PeerUp(new_peer)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_emit_old_peer_update_when_reused_fullname_has_backup_instance(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let old_fp = [0x55_u8; 32];
+        let new_fp = [0x66_u8; 32];
+        let old_primary = make_peer(old_fp, "node", "192.168.1.10:4242")?;
+        let old_backup = make_peer(old_fp, "node", "172.17.0.1:4242")?;
+        let new_peer = make_peer(new_fp, "other", "192.168.1.20:4242")?;
+        let mut catalogue = PeerCatalogue::default();
+
+        catalogue.on_resolved("primary._gitler._udp.local.".to_owned(), old_primary);
+        catalogue.on_resolved("backup._gitler._udp.local.".to_owned(), old_backup.clone());
+        let events =
+            catalogue.on_resolved("primary._gitler._udp.local.".to_owned(), new_peer.clone());
+
+        assert_eq!(
+            events,
+            [
+                Some(DiscoveryEvent::PeerUpdated(old_backup)),
+                Some(DiscoveryEvent::PeerUp(new_peer)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_should_ignore_removing_unknown_fullname() {
+        let mut catalogue = PeerCatalogue::default();
+        assert_eq!(catalogue.on_removed("missing._gitler._udp.local."), None);
+    }
+
+    #[test]
+    fn local_ipv4_candidates_should_be_valid_unique_and_ranked() {
+        let candidates = local_ipv4_candidates();
+        let unique: BTreeSet<Ipv4Addr> = candidates.iter().copied().collect();
+
+        assert_eq!(candidates.len(), unique.len());
+        for ip in &candidates {
+            assert!(!ip.is_loopback());
+            assert!(!ip.is_unspecified());
+            assert!(!ip.is_multicast());
+        }
+        let mut expected = candidates.clone();
+        expected.sort_by_key(|ip| (ipv4_rank(*ip), *ip));
+        assert_eq!(candidates, expected);
+    }
+
+    #[tokio::test]
+    async fn peer_browser_should_shutdown_promptly() -> Result<(), Box<dyn std::error::Error>> {
+        let mut browser = PeerBrowser::start()?;
+        browser.shutdown();
+        let drained = timeout(Duration::from_secs(2), async {
+            while browser.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "browser did not close promptly after shutdown"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_browser_should_drop_cleanly_without_hanging(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let browser = browse_peers()?;
+        drop(browser);
+        Ok(())
     }
 }

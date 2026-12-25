@@ -8,11 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{
-    sync::{watch, Semaphore},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 use crate::{
     discovery::Peer,
@@ -27,13 +23,14 @@ use crate::{
 };
 
 use super::{
-    emit, is_shutdown_requested,
+    emit_terminal_error, emit_with, is_shutdown_requested, next_transfer_id,
     pipeline::{
         send_large_file, send_small_file_batch, BATCH_WORKER_COUNT, MAX_CONCURRENT_LARGE_STREAMS,
         SMALL_FILE_THRESHOLD,
     },
-    wait_for_shutdown, EventSink, TransferError, TransferEvent, TransferStats, APPROVAL_TIMEOUT,
-    CONTROL_TIMEOUT, MANIFEST_TIMEOUT,
+    run_cancellable_timeout, wait_for_shutdown, EventSink, TransferError, TransferEvent,
+    TransferId, TransferMetrics, TransferStats, APPROVAL_TIMEOUT, CONTROL_TIMEOUT,
+    MANIFEST_TIMEOUT,
 };
 
 const CLOSE_IDLE_TIMEOUT: Duration = Duration::from_millis(10);
@@ -77,7 +74,44 @@ pub async fn send_collected_files_with_events(
     files: Vec<SendFile>,
     peer: &Peer,
     events: Option<&EventSink>,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<TransferStats, GitlerError> {
+    let transfer_id = next_transfer_id();
+    let metrics = Arc::new(TransferMetrics::new());
+    let result = send_collected_inner(
+        transfer_id,
+        files,
+        peer,
+        events,
+        cancel,
+        Arc::clone(&metrics),
+    )
+    .await;
+    match &result {
+        Ok(stats) => {
+            emit_with(events, || TransferEvent::TransferCompleted {
+                transfer_id,
+                outgoing: true,
+                files: stats.files,
+                total_bytes: stats.total_bytes,
+                elapsed: stats.elapsed,
+            });
+        }
+        Err(error) => {
+            let files_committed = metrics.snapshot().files_committed;
+            emit_terminal_error(events, transfer_id, true, files_committed, error);
+        }
+    }
+    result
+}
+
+async fn send_collected_inner(
+    transfer_id: TransferId,
+    files: Vec<SendFile>,
+    peer: &Peer,
+    events: Option<&EventSink>,
     mut cancel: Option<watch::Receiver<bool>>,
+    metrics: Arc<TransferMetrics>,
 ) -> Result<TransferStats, GitlerError> {
     if is_shutdown_requested(cancel.as_ref()) {
         return Err(TransferError::Cancelled.into());
@@ -87,13 +121,14 @@ pub async fn send_collected_files_with_events(
             .checked_add(file.size)
             .ok_or(TransferError::TotalSizeOverflow)
     })?;
+    let file_count = files.len();
     let header = TransferHeader {
         version: VERSION,
-        total_files: files.len() as u64,
+        total_files: file_count as u64,
         total_bytes,
         hash_algorithm: HASH_ALGORITHM.to_owned(),
     };
-    let manifest: Vec<ManifestEntry> = files
+    let manifest: Arc<[ManifestEntry]> = files
         .iter()
         .map(|file| ManifestEntry {
             path: file.relative_path.clone(),
@@ -101,21 +136,19 @@ pub async fn send_collected_files_with_events(
         })
         .collect();
 
-    emit(
-        events,
-        TransferEvent::Prepared {
-            file_count: files.len(),
-            total_bytes,
-            peer_name: peer.name.clone(),
-            peer_id: peer.id.clone(),
-        },
-    );
-    emit(
-        events,
-        TransferEvent::Connecting {
-            address: peer.address,
-        },
-    );
+    emit_with(events, || TransferEvent::Prepared {
+        transfer_id,
+        file_count,
+        total_bytes,
+        peer_name: peer.name.clone(),
+        peer_id: peer.id.clone(),
+        peer_fingerprint: peer.fingerprint,
+        manifest: Arc::clone(&manifest),
+    });
+    emit_with(events, || TransferEvent::Connecting {
+        transfer_id,
+        address: peer.address,
+    });
 
     let client_config = pinned_client_config(peer.fingerprint)?;
     let endpoint = create_client_endpoint(
@@ -137,39 +170,72 @@ pub async fn send_collected_files_with_events(
             return Err(TransferError::Cancelled.into());
         }
     };
-    emit(
-        events,
-        TransferEvent::Connected {
-            remote: peer.address,
-        },
-    );
+    emit_with(events, || TransferEvent::Connected {
+        transfer_id,
+        remote: peer.address,
+    });
+    emit_with(events, || TransferEvent::Negotiating {
+        transfer_id,
+        remote: peer.address,
+    });
 
-    let (mut control_send, mut control_receive) = timeout(CONTROL_TIMEOUT, connection.open_bi())
-        .await
-        .map_err(|_| TransferError::Timeout("receiver did not accept control stream in time"))?
-        .map_err(TransferError::Connection)?;
-    timeout(CONTROL_TIMEOUT, write_message(&mut control_send, &header))
-        .await
-        .map_err(|_| {
-            TransferError::Timeout("receiver stalled before accepting transfer header")
-        })??;
-    timeout(
+    let (mut control_send, mut control_receive) = match run_cancellable_timeout(
+        CONTROL_TIMEOUT,
+        "receiver did not accept control stream in time",
+        &mut cancel,
+        connection.open_bi(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(TransferError::Cancelled) => return cancel_sender(&connection, &endpoint).await,
+        Err(error) => return Err(error.into()),
+    };
+    match run_cancellable_timeout(
+        CONTROL_TIMEOUT,
+        "receiver stalled before accepting transfer header",
+        &mut cancel,
+        write_message(&mut control_send, &header),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(TransferError::Cancelled) => return cancel_sender(&connection, &endpoint).await,
+        Err(error) => return Err(error.into()),
+    }
+    match run_cancellable_timeout(
         MANIFEST_TIMEOUT,
+        "receiver stalled before accepting transfer manifest",
+        &mut cancel,
         write_manifest_chunks(&mut control_send, &manifest),
     )
     .await
-    .map_err(|_| TransferError::Timeout("receiver stalled before accepting transfer manifest"))??;
+    {
+        Ok(()) => {}
+        Err(TransferError::Cancelled) => return cancel_sender(&connection, &endpoint).await,
+        Err(error) => return Err(error.into()),
+    }
     control_send.finish().map_err(TransferError::ClosedStream)?;
 
-    let response: TransferResponse = tokio::select! {
-        result = timeout(APPROVAL_TIMEOUT, read_message(&mut control_receive)) => {
-            result.map_err(|_| {
-                TransferError::Timeout("receiver did not respond to transfer request in time")
-            })??
-        }
-        () = wait_for_shutdown(&mut cancel) => {
-            return cancel_sender(&connection, &endpoint).await;
-        }
+    emit_with(events, || TransferEvent::AwaitingApproval {
+        transfer_id,
+        remote: peer.address,
+        file_count,
+        total_bytes,
+        outgoing: true,
+    });
+
+    let response: TransferResponse = match run_cancellable_timeout(
+        APPROVAL_TIMEOUT,
+        "receiver did not respond to transfer request in time",
+        &mut cancel,
+        read_message(&mut control_receive),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(TransferError::Cancelled) => return cancel_sender(&connection, &endpoint).await,
+        Err(error) => return Err(error.into()),
     };
     if !response.accepted {
         return Err(TransferError::Rejected {
@@ -178,16 +244,18 @@ pub async fn send_collected_files_with_events(
         }
         .into());
     }
-    emit(
-        events,
-        TransferEvent::Approved {
-            file_count: files.len(),
-            total_bytes,
-        },
-    );
+    emit_with(events, || TransferEvent::Approved {
+        transfer_id,
+        file_count,
+        total_bytes,
+        outgoing: true,
+        metrics: Arc::clone(&metrics),
+        manifest: Arc::clone(&manifest),
+    });
+    drop(manifest);
 
     let started = Instant::now();
-    let file_count = files.len();
+    let observe_metrics = events.is_some();
 
     let mut large_files = Vec::new();
     let mut small_files = Vec::new();
@@ -200,27 +268,19 @@ pub async fn send_collected_files_with_events(
     }
 
     let mut tasks = JoinSet::new();
+    let mut large_iter = large_files.into_iter();
+    let mut active_large = 0_usize;
 
-    if !large_files.is_empty() {
-        let large_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_LARGE_STREAMS));
-        for (index, file) in large_files {
-            let connection = connection.clone();
-            let permits = Arc::clone(&large_permits);
-            let task_events = events.cloned();
-            tasks.spawn(async move {
-                let _permit = permits
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| TransferError::TaskJoin(error.to_string()))?;
-                let (send, receive) = timeout(CONTROL_TIMEOUT, connection.open_bi())
-                    .await
-                    .map_err(|_| {
-                        TransferError::Timeout("receiver did not accept file stream in time")
-                    })?
-                    .map_err(TransferError::Connection)?;
-                send_large_file(index, &file, send, receive, task_events.as_ref()).await
-            });
-        }
+    while active_large < MAX_CONCURRENT_LARGE_STREAMS
+        && spawn_next_large_file(
+            &mut large_iter,
+            &connection,
+            observe_metrics,
+            &metrics,
+            &mut tasks,
+        )
+    {
+        active_large += 1;
     }
 
     if !small_files.is_empty() {
@@ -235,7 +295,7 @@ pub async fn send_collected_files_with_events(
                 continue;
             }
             let connection = connection.clone();
-            let task_events = events.cloned();
+            let task_metrics = observe_metrics.then(|| Arc::clone(&metrics));
             tasks.spawn(async move {
                 let (send, receive) = timeout(CONTROL_TIMEOUT, connection.open_bi())
                     .await
@@ -243,7 +303,8 @@ pub async fn send_collected_files_with_events(
                         TransferError::Timeout("receiver did not accept batch stream in time")
                     })?
                     .map_err(TransferError::Connection)?;
-                send_small_file_batch(bucket, send, receive, task_events.as_ref()).await
+                send_small_file_batch(bucket, send, receive, task_metrics).await?;
+                Ok(StreamTaskKind::Batch)
             });
         }
     }
@@ -255,15 +316,28 @@ pub async fn send_collected_files_with_events(
                     break;
                 };
                 match result {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(kind)) => {
+                        if matches!(kind, StreamTaskKind::Large) {
+                            active_large = active_large.saturating_sub(1);
+                            if spawn_next_large_file(
+                                &mut large_iter,
+                                &connection,
+                                observe_metrics,
+                                &metrics,
+                                &mut tasks,
+                            ) {
+                                active_large += 1;
+                            }
+                        }
+                    }
                     Ok(Err(error)) => {
-                        tasks.abort_all();
+                        abort_and_drain(&mut tasks).await;
                         connection.close(1_u32.into(), b"transfer failed");
                         let _ = timeout(CLOSE_IDLE_TIMEOUT, endpoint.wait_idle()).await;
                         return Err(error);
                     }
                     Err(join_error) => {
-                        tasks.abort_all();
+                        abort_and_drain(&mut tasks).await;
                         connection.close(1_u32.into(), b"transfer failed");
                         let _ = timeout(CLOSE_IDLE_TIMEOUT, endpoint.wait_idle()).await;
                         return Err(TransferError::TaskJoin(join_error.to_string()).into());
@@ -271,12 +345,16 @@ pub async fn send_collected_files_with_events(
                 }
             }
             () = wait_for_shutdown(&mut cancel) => {
-                tasks.abort_all();
+                abort_and_drain(&mut tasks).await;
                 return cancel_sender(&connection, &endpoint).await;
             }
         }
     }
 
+    emit_with(events, || TransferEvent::Finalizing {
+        transfer_id,
+        outgoing: true,
+    });
     let stats = TransferStats {
         files: file_count,
         total_bytes,
@@ -284,15 +362,41 @@ pub async fn send_collected_files_with_events(
     };
     connection.close(0_u32.into(), b"transfer complete");
     let _ = timeout(CLOSE_IDLE_TIMEOUT, endpoint.wait_idle()).await;
-    emit(
-        events,
-        TransferEvent::TransferCompleted {
-            files: stats.files,
-            total_bytes: stats.total_bytes,
-            elapsed: stats.elapsed,
-        },
-    );
     Ok(stats)
+}
+
+#[derive(Clone, Copy)]
+enum StreamTaskKind {
+    Large,
+    Batch,
+}
+
+fn spawn_next_large_file(
+    large_iter: &mut std::vec::IntoIter<(usize, SendFile)>,
+    connection: &quinn::Connection,
+    observe_metrics: bool,
+    metrics: &Arc<TransferMetrics>,
+    tasks: &mut JoinSet<Result<StreamTaskKind, GitlerError>>,
+) -> bool {
+    let Some((index, file)) = large_iter.next() else {
+        return false;
+    };
+    let connection = connection.clone();
+    let task_metrics = observe_metrics.then(|| Arc::clone(metrics));
+    tasks.spawn(async move {
+        let (send, receive) = timeout(CONTROL_TIMEOUT, connection.open_bi())
+            .await
+            .map_err(|_| TransferError::Timeout("receiver did not accept file stream in time"))?
+            .map_err(TransferError::Connection)?;
+        send_large_file(index, &file, send, receive, task_metrics).await?;
+        Ok(StreamTaskKind::Large)
+    });
+    true
+}
+
+async fn abort_and_drain(tasks: &mut JoinSet<Result<StreamTaskKind, GitlerError>>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn cancel_sender(

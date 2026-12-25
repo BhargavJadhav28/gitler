@@ -14,7 +14,10 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use quinn::{RecvStream, SendStream};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, watch, Notify},
+    time::timeout,
+};
 
 use crate::{
     error::GitlerError,
@@ -26,8 +29,9 @@ use crate::{
 };
 
 use super::{
-    emit, EventSink, TransferError, TransferEvent, CHUNK_TIMEOUT, CONTROL_TIMEOUT,
-    REJECTION_FLUSH_TIMEOUT,
+    emit_with, is_shutdown_requested, run_cancellable_timeout, wait_for_shutdown, EventSink,
+    TransferError, TransferEvent, TransferId, TransferMetrics, CHUNK_TIMEOUT, CONTROL_TIMEOUT,
+    REJECTION_FLUSH_TIMEOUT, VERBOSE_SAVE_THRESHOLD,
 };
 
 /// Chunk size used for streaming large files across the pipeline (1 MiB).
@@ -117,6 +121,62 @@ impl CompletionTracker {
     pub(crate) fn is_complete(&self) -> bool {
         self.completed.load(Ordering::Acquire) == self.total
     }
+
+    #[cfg(test)]
+    pub(crate) fn completed(&self) -> usize {
+        self.completed.load(Ordering::Acquire)
+    }
+}
+
+/// Tracks active `spawn_blocking` filesystem writer tasks so cancellation waits for every
+/// in-flight disk commit or `.part` cleanup to finish before snapshotting terminal counts.
+#[derive(Default)]
+pub(crate) struct ActiveWriterTracker {
+    active: AtomicUsize,
+    notify: Notify,
+}
+
+/// RAII guard keeping [`ActiveWriterTracker`] non-zero until a blocking writer task exits.
+pub(crate) struct WriterGuard {
+    tracker: Arc<ActiveWriterTracker>,
+}
+
+impl ActiveWriterTracker {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn enter(self: &Arc<Self>) -> WriterGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        WriterGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_all_settled(&self) {
+        loop {
+            // Pin and enable the waiter BEFORE checking count to avoid lost wakeups.
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
 }
 
 /// Shared directory-existence cache so `create_dir_all` runs once per unique directory.
@@ -132,8 +192,9 @@ pub(crate) async fn send_large_file(
     file: &SendFile,
     mut send: SendStream,
     mut receive: RecvStream,
-    events: Option<&EventSink>,
+    metrics: Option<Arc<TransferMetrics>>,
 ) -> Result<(), GitlerError> {
+    let _stream_guard = metrics.as_ref().map(TransferMetrics::enter_stream);
     let index_u32 = u32::try_from(index).map_err(|_| TransferError::OutOfRangeFileIndex {
         index,
         total: u32::MAX as usize,
@@ -144,15 +205,9 @@ pub(crate) async fn send_large_file(
     )
     .await
     .map_err(|_| TransferError::Timeout("receiver stalled before accepting file header"))??;
-    emit(
-        events,
-        TransferEvent::FileStarted {
-            index,
-            path: file.relative_path.clone(),
-            size: file.size,
-            outgoing: true,
-        },
-    );
+    if let Some(ref metrics) = metrics {
+        metrics.set_sampled_file_index(index);
+    }
 
     let (data_tx, mut data_rx) = mpsc::channel::<Bytes>(PIPELINE_CHANNEL_CAPACITY);
     let source_path = file.source_path.clone();
@@ -201,13 +256,10 @@ pub(crate) async fn send_large_file(
         let chunk_len = chunk.len() as u64;
         match timeout(CHUNK_TIMEOUT, send.write_chunk(chunk)).await {
             Ok(Ok(())) => {
-                emit(
-                    events,
-                    TransferEvent::Progress {
-                        index,
-                        bytes: chunk_len,
-                    },
-                );
+                if let Some(ref metrics) = metrics {
+                    metrics.add_bytes(chunk_len);
+                    metrics.set_sampled_file_index(index);
+                }
             }
             Ok(Err(error)) => {
                 stream_err = Some(TransferError::WriteStream(error).into());
@@ -231,7 +283,6 @@ pub(crate) async fn send_large_file(
 
     if let Some(error) = stream_err {
         let _ = send.reset(0_u32.into());
-        emit(events, TransferEvent::FileAborted { index });
         return Err(error);
     }
 
@@ -239,7 +290,6 @@ pub(crate) async fn send_large_file(
         Ok(digest) => digest,
         Err(error) => {
             let _ = send.reset(0_u32.into());
-            emit(events, TransferEvent::FileAborted { index });
             return Err(error);
         }
     };
@@ -257,7 +307,6 @@ pub(crate) async fn send_large_file(
         .await
         .map_err(|_| TransferError::Timeout("receiver stalled before acknowledging file"))??;
     if let Err(reason) = status {
-        emit(events, TransferEvent::FileAborted { index });
         return Err(TransferError::Rejected {
             context: format!("receiver rejected {}", file.relative_path),
             reason,
@@ -265,15 +314,10 @@ pub(crate) async fn send_large_file(
         .into());
     }
 
-    emit(
-        events,
-        TransferEvent::FileCompleted {
-            index,
-            path: file.relative_path.clone(),
-            destination: None,
-            outgoing: true,
-        },
-    );
+    if let Some(ref metrics) = metrics {
+        metrics.inc_files_committed(1);
+        metrics.add_bytes_committed(file.size);
+    }
     Ok(())
 }
 
@@ -282,8 +326,9 @@ pub(crate) async fn send_small_file_batch(
     items: Vec<(usize, SendFile)>,
     mut send: SendStream,
     mut receive: RecvStream,
-    events: Option<&EventSink>,
+    metrics: Option<Arc<TransferMetrics>>,
 ) -> Result<(), GitlerError> {
+    let _stream_guard = metrics.as_ref().map(TransferMetrics::enter_stream);
     timeout(CONTROL_TIMEOUT, write_batch_header(&mut send))
         .await
         .map_err(|_| TransferError::Timeout("receiver stalled before accepting batch header"))??;
@@ -310,21 +355,14 @@ pub(crate) async fn send_small_file_batch(
     });
 
     let mut stream_err: Option<GitlerError> = None;
+    let mut sent_count = 0_u64;
+    let mut sent_bytes = 0_u64;
 
-    while let Some((index, file, payload, digest)) = ready_rx.recv().await {
+    while let Some((index, _file, payload, digest)) = ready_rx.recv().await {
         let index_u32 = u32::try_from(index).map_err(|_| TransferError::OutOfRangeFileIndex {
             index,
             total: u32::MAX as usize,
         })?;
-        emit(
-            events,
-            TransferEvent::FileStarted {
-                index,
-                path: file.relative_path.clone(),
-                size: file.size,
-                outgoing: true,
-            },
-        );
         let payload_len = payload.len() as u64;
         let write_result = timeout(CHUNK_TIMEOUT, async {
             send.write_chunk(Bytes::copy_from_slice(&index_u32.to_be_bytes()))
@@ -339,31 +377,19 @@ pub(crate) async fn send_small_file_batch(
 
         match write_result {
             Ok(Ok(())) => {
-                emit(
-                    events,
-                    TransferEvent::Progress {
-                        index,
-                        bytes: payload_len,
-                    },
-                );
-                emit(
-                    events,
-                    TransferEvent::FileCompleted {
-                        index,
-                        path: file.relative_path,
-                        destination: None,
-                        outgoing: true,
-                    },
-                );
+                sent_count += 1;
+                sent_bytes += payload_len;
+                if let Some(ref metrics) = metrics {
+                    metrics.add_bytes(payload_len);
+                    metrics.set_sampled_file_index(index);
+                }
             }
             Ok(Err(error)) => {
-                emit(events, TransferEvent::FileAborted { index });
                 stream_err = Some(TransferError::WriteStream(error).into());
                 drop(ready_rx);
                 break;
             }
             Err(_) => {
-                emit(events, TransferEvent::FileAborted { index });
                 stream_err = Some(
                     TransferError::Timeout("receiver stalled while sending small-file batch")
                         .into(),
@@ -405,6 +431,10 @@ pub(crate) async fn send_small_file_batch(
         .into());
     }
 
+    if let Some(ref metrics) = metrics {
+        metrics.inc_files_committed(sent_count);
+        metrics.add_bytes_committed(sent_bytes);
+    }
     Ok(())
 }
 
@@ -436,45 +466,68 @@ enum WriterMsg {
 }
 
 /// Receives a single file on a `STREAM_KIND_SINGLE_FILE` stream using zero-copy `read_chunk`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline entry point mirrors the shared per-stream receiver state"
+)]
 pub(crate) async fn receive_large_file(
+    transfer_id: TransferId,
     mut send: SendStream,
     mut receive: RecvStream,
     output: PathBuf,
     manifest: Arc<[ManifestEntry]>,
     tracker: Arc<CompletionTracker>,
     verified_dirs: VerifiedDirs,
+    metrics: Option<Arc<TransferMetrics>>,
     events: Option<EventSink>,
+    writers: Arc<ActiveWriterTracker>,
+    cancel_flag: Arc<AtomicBool>,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), GitlerError> {
-    let index = timeout(CONTROL_TIMEOUT, read_u32_be(&mut receive))
-        .await
-        .map_err(|_| TransferError::Timeout("sender did not identify file stream in time"))??
-        as usize;
+    let _stream_guard = metrics.as_ref().map(TransferMetrics::enter_stream);
+    if cancel_flag.load(Ordering::Acquire) || is_shutdown_requested(shutdown.as_ref()) {
+        return Err(TransferError::Cancelled.into());
+    }
+    let index = run_cancellable_timeout(
+        CONTROL_TIMEOUT,
+        "sender did not identify file stream in time",
+        &mut shutdown,
+        read_u32_be(&mut receive),
+    )
+    .await? as usize;
 
     if let Err(error) = tracker.claim(index) {
         send_error_and_finish(&mut send, &error.to_string()).await;
         return Err(error.into());
     }
-    let entry = &manifest[index];
-
-    emit(
-        events.as_ref(),
-        TransferEvent::FileStarted {
-            index,
-            path: entry.path.clone(),
-            size: entry.size,
-            outgoing: false,
-        },
-    );
+    let file_size = manifest[index].size;
+    let emit_file_saved = events.is_some()
+        && (manifest.len() <= VERBOSE_SAVE_THRESHOLD || tracing::enabled!(tracing::Level::INFO));
+    let writer_events = if emit_file_saved { events } else { None };
+    if let Some(ref metrics) = metrics {
+        metrics.set_sampled_file_index(index);
+    }
 
     let (write_tx, mut write_rx) = mpsc::channel::<WriterMsg>(PIPELINE_CHANNEL_CAPACITY);
-    let rel_path = entry.path.clone();
-    let writer_task = tokio::task::spawn_blocking(move || -> Result<PathBuf, GitlerError> {
-        let (directory, file_name) = resolve_verified_parent(&output, &rel_path, &verified_dirs)?;
+    let writer_metrics = metrics.as_ref().map(Arc::clone);
+    let writer_cancel = Arc::clone(&cancel_flag);
+    let writer_guard = writers.enter();
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), GitlerError> {
+        // Declared first so staged `.part` cleanup completes before releasing the tracker.
+        let _writer_guard = writer_guard;
+        if writer_cancel.load(Ordering::Acquire) {
+            return Err(TransferError::Cancelled.into());
+        }
+        let rel_path = &manifest[index].path;
+        let (directory, file_name) = resolve_verified_parent(&output, rel_path, &verified_dirs)?;
         let mut staged = StagedFile::create(&directory)?;
         let mut hasher = blake3::Hasher::new();
         let mut expected_digest: Option<[u8; DIGEST_LENGTH]> = None;
 
         while let Some(msg) = write_rx.blocking_recv() {
+            if writer_cancel.load(Ordering::Acquire) {
+                return Err(TransferError::Cancelled.into());
+            }
             match msg {
                 WriterMsg::Data(chunk) => {
                     hasher.update(&chunk);
@@ -487,6 +540,9 @@ pub(crate) async fn receive_large_file(
             }
         }
 
+        if writer_cancel.load(Ordering::Acquire) {
+            return Err(TransferError::Cancelled.into());
+        }
         let Some(expected) = expected_digest else {
             return Err(TransferError::EarlyEof.into());
         };
@@ -494,57 +550,81 @@ pub(crate) async fn receive_large_file(
         if actual != expected {
             return Err(TransferError::DigestMismatch.into());
         }
-        Ok(staged.commit(&file_name)?)
+        if writer_cancel.load(Ordering::Acquire) {
+            return Err(TransferError::Cancelled.into());
+        }
+        let destination = staged.commit(&file_name)?;
+        tracker.mark_completed(1);
+        if let Some(ref metrics) = writer_metrics {
+            metrics.inc_files_committed(1);
+            metrics.add_bytes_committed(manifest[index].size);
+        }
+        emit_with(writer_events.as_ref(), || TransferEvent::FileSaved {
+            transfer_id,
+            index,
+            path: rel_path.clone(),
+            destination,
+        });
+        Ok(())
     });
 
-    let mut remaining = entry.size;
+    let mut remaining = file_size;
     let mut digest_buf = [0_u8; DIGEST_LENGTH];
     let mut digest_filled = 0;
     let mut read_error: Option<GitlerError> = None;
 
     while remaining > 0 || digest_filled < DIGEST_LENGTH {
-        let chunk =
-            match timeout(CHUNK_TIMEOUT, receive.read_chunk(PIPELINE_CHUNK_SIZE, true)).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => {
-                    read_error = Some(
-                        if remaining > 0 {
-                            TransferError::EarlyEof
-                        } else {
-                            TransferError::MissingDigest
-                        }
-                        .into(),
-                    );
-                    break;
-                }
-                Ok(Err(error)) => {
-                    read_error = Some(TransferError::ReadStream(error).into());
-                    break;
-                }
-                Err(_) => {
-                    read_error = Some(
-                        TransferError::Timeout("sender stalled while file data was being received")
-                            .into(),
-                    );
-                    break;
-                }
-            };
+        if cancel_flag.load(Ordering::Acquire) {
+            read_error = Some(TransferError::Cancelled.into());
+            break;
+        }
+        let chunk = match run_cancellable_timeout(
+            CHUNK_TIMEOUT,
+            "sender stalled while file data was being received",
+            &mut shutdown,
+            receive.read_chunk(PIPELINE_CHUNK_SIZE, true),
+        )
+        .await
+        {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => {
+                read_error = Some(
+                    if remaining > 0 {
+                        TransferError::EarlyEof
+                    } else {
+                        TransferError::MissingDigest
+                    }
+                    .into(),
+                );
+                break;
+            }
+            Err(error) => {
+                read_error = Some(error.into());
+                break;
+            }
+        };
 
         let mut bytes = chunk.bytes;
         if remaining > 0 {
             let take = cmp::min(remaining, bytes.len() as u64) as usize;
             let body_part = bytes.split_to(take);
-            if write_tx.send(WriterMsg::Data(body_part)).await.is_err() {
-                break;
+            let send_outcome = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => None,
+                sent = write_tx.send(WriterMsg::Data(body_part)) => Some(sent),
+            };
+            match send_outcome {
+                None => {
+                    read_error = Some(TransferError::Cancelled.into());
+                    break;
+                }
+                Some(Err(_)) => break,
+                Some(Ok(())) => {}
             }
             remaining -= take as u64;
-            emit(
-                events.as_ref(),
-                TransferEvent::Progress {
-                    index,
-                    bytes: take as u64,
-                },
-            );
+            if let Some(ref metrics) = metrics {
+                metrics.add_bytes(take as u64);
+            }
         }
         if !bytes.is_empty() && digest_filled < DIGEST_LENGTH {
             let take = cmp::min(DIGEST_LENGTH - digest_filled, bytes.len());
@@ -553,8 +633,18 @@ pub(crate) async fn receive_large_file(
         }
     }
 
-    if read_error.is_none() && digest_filled == DIGEST_LENGTH {
-        let _ = write_tx.send(WriterMsg::Finish(digest_buf)).await;
+    if read_error.is_some() {
+        cancel_flag.store(true, Ordering::Release);
+    } else if digest_filled == DIGEST_LENGTH {
+        let send_outcome = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => None,
+            sent = write_tx.send(WriterMsg::Finish(digest_buf)) => Some(sent),
+        };
+        if send_outcome.is_none() {
+            cancel_flag.store(true, Ordering::Release);
+            read_error = Some(TransferError::Cancelled.into());
+        }
     }
     drop(write_tx);
 
@@ -562,35 +652,78 @@ pub(crate) async fn receive_large_file(
         .await
         .map_err(|error| TransferError::TaskJoin(error.to_string()))?;
 
-    let destination = match (read_error, writer_result) {
+    match (read_error, writer_result) {
         (Some(err), _) => {
-            emit(events.as_ref(), TransferEvent::FileAborted { index });
-            send_error_and_finish(&mut send, &err.to_string()).await;
+            if !matches!(err, GitlerError::Transfer(TransferError::Cancelled)) {
+                send_error_and_finish(&mut send, &err.to_string()).await;
+            }
             return Err(err);
         }
         (None, Err(err)) => {
-            emit(events.as_ref(), TransferEvent::FileAborted { index });
-            send_error_and_finish(&mut send, &err.to_string()).await;
+            if !matches!(err, GitlerError::Transfer(TransferError::Cancelled)) {
+                send_error_and_finish(&mut send, &err.to_string()).await;
+            }
             return Err(err);
         }
-        (None, Ok(destination)) => destination,
-    };
+        (None, Ok(())) => {}
+    }
 
-    tracker.mark_completed(1);
-    timeout(CONTROL_TIMEOUT, write_status_ok(&mut send))
-        .await
-        .map_err(|_| TransferError::Timeout("sender stalled before file acknowledgement"))??;
+    run_cancellable_timeout(
+        CONTROL_TIMEOUT,
+        "sender stalled before file acknowledgement",
+        &mut shutdown,
+        write_status_ok(&mut send),
+    )
+    .await?;
     send.finish().map_err(TransferError::ClosedStream)?;
+    Ok(())
+}
 
-    emit(
-        events.as_ref(),
-        TransferEvent::FileCompleted {
-            index,
-            path: entry.path.clone(),
-            destination: Some(destination),
-            outgoing: false,
-        },
-    );
+/// Verified small-file payload queued for sequential staging and commit.
+pub(crate) struct VerifiedFile {
+    pub(crate) index: usize,
+    pub(crate) payload: Bytes,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared blocking writer helper mirrors the per-stream receiver state"
+)]
+pub(crate) fn write_verified_batch(
+    transfer_id: TransferId,
+    mut write_rx: mpsc::Receiver<VerifiedFile>,
+    output: PathBuf,
+    manifest: Arc<[ManifestEntry]>,
+    tracker: Arc<CompletionTracker>,
+    verified_dirs: VerifiedDirs,
+    metrics: Option<Arc<TransferMetrics>>,
+    events: Option<EventSink>,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(), GitlerError> {
+    while let Some(item) = write_rx.blocking_recv() {
+        if cancel_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let rel_path = &manifest[item.index].path;
+        let (directory, file_name) = resolve_verified_parent(&output, rel_path, &verified_dirs)?;
+        let mut staged = StagedFile::create(&directory)?;
+        staged.write_all(&item.payload)?;
+        if cancel_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let destination = staged.commit(&file_name)?;
+        tracker.mark_completed(1);
+        if let Some(ref metrics) = metrics {
+            metrics.inc_files_committed(1);
+            metrics.add_bytes_committed(manifest[item.index].size);
+        }
+        emit_with(events.as_ref(), || TransferEvent::FileSaved {
+            transfer_id,
+            index: item.index,
+            path: rel_path.clone(),
+            destination,
+        });
+    }
     Ok(())
 }
 
@@ -598,60 +731,74 @@ pub(crate) async fn receive_large_file(
 ///
 /// Each file's BLAKE3 digest is verified in memory before the destination file is created or
 /// written on disk.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline entry point mirrors the shared per-stream receiver state"
+)]
 pub(crate) async fn receive_small_file_batch(
+    transfer_id: TransferId,
     mut send: SendStream,
     mut receive: RecvStream,
     output: PathBuf,
     manifest: Arc<[ManifestEntry]>,
     tracker: Arc<CompletionTracker>,
     verified_dirs: VerifiedDirs,
+    metrics: Option<Arc<TransferMetrics>>,
     events: Option<EventSink>,
+    writers: Arc<ActiveWriterTracker>,
+    cancel_flag: Arc<AtomicBool>,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), GitlerError> {
-    struct VerifiedFile {
-        index: usize,
-        relative_path: String,
-        payload: Bytes,
+    let _stream_guard = metrics.as_ref().map(TransferMetrics::enter_stream);
+    if cancel_flag.load(Ordering::Acquire) || is_shutdown_requested(shutdown.as_ref()) {
+        return Err(TransferError::Cancelled.into());
     }
 
-    let (write_tx, mut write_rx) = mpsc::channel::<VerifiedFile>(BATCH_WRITE_QUEUE_CAPACITY);
-    let writer_events = events.clone();
+    let (write_tx, write_rx) = mpsc::channel::<VerifiedFile>(BATCH_WRITE_QUEUE_CAPACITY);
+    let emit_file_saved = events.is_some()
+        && (manifest.len() <= VERBOSE_SAVE_THRESHOLD || tracing::enabled!(tracing::Level::INFO));
+    let writer_events = if emit_file_saved { events } else { None };
+    let writer_manifest = Arc::clone(&manifest);
+    let writer_metrics = metrics.as_ref().map(Arc::clone);
     let writer_tracker = Arc::clone(&tracker);
+    let writer_cancel = Arc::clone(&cancel_flag);
+    let writer_guard = writers.enter();
 
-    let writer_task = tokio::task::spawn_blocking(move || -> Result<(), GitlerError> {
-        while let Some(item) = write_rx.blocking_recv() {
-            let (directory, file_name) =
-                resolve_verified_parent(&output, &item.relative_path, &verified_dirs)?;
-            let mut staged = StagedFile::create(&directory)?;
-            staged.write_all(&item.payload)?;
-            let destination = staged.commit(&file_name)?;
-            writer_tracker.mark_completed(1);
-            emit(
-                writer_events.as_ref(),
-                TransferEvent::FileCompleted {
-                    index: item.index,
-                    path: item.relative_path,
-                    destination: Some(destination),
-                    outgoing: false,
-                },
-            );
-        }
-        Ok(())
+    let writer_task = tokio::task::spawn_blocking(move || {
+        // Declared first so staged `.part` cleanup completes before releasing the tracker.
+        let _writer_guard = writer_guard;
+        write_verified_batch(
+            transfer_id,
+            write_rx,
+            output,
+            writer_manifest,
+            writer_tracker,
+            verified_dirs,
+            writer_metrics,
+            writer_events,
+            writer_cancel,
+        )
     });
 
     let mut reader = ChunkReader::new(&mut receive);
     let mut batch_error: Option<GitlerError> = None;
 
     loop {
-        let index_u32 = match timeout(CONTROL_TIMEOUT, reader.read_u32_be()).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => {
-                batch_error = Some(error);
-                break;
-            }
-            Err(_) => {
-                batch_error = Some(
-                    TransferError::Timeout("sender stalled while sending batch file index").into(),
-                );
+        if cancel_flag.load(Ordering::Acquire) {
+            batch_error = Some(TransferError::Cancelled.into());
+            break;
+        }
+        let index_u32 = match run_cancellable_timeout(
+            CONTROL_TIMEOUT,
+            "sender stalled while sending batch file index",
+            &mut shutdown,
+            reader.read_u32_be(),
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                batch_error = Some(error.into());
                 break;
             }
         };
@@ -676,101 +823,109 @@ pub(crate) async fn receive_small_file_batch(
             );
             break;
         }
-        let size = usize::try_from(entry.size).map_err(|_| TransferError::BatchFileTooLarge {
-            index,
-            size: entry.size,
-        })?;
+        let Ok(size) = usize::try_from(entry.size) else {
+            batch_error = Some(
+                TransferError::BatchFileTooLarge {
+                    index,
+                    size: entry.size,
+                }
+                .into(),
+            );
+            break;
+        };
+        if let Some(ref metrics) = metrics {
+            metrics.set_sampled_file_index(index);
+        }
 
-        emit(
-            events.as_ref(),
-            TransferEvent::FileStarted {
-                index,
-                path: entry.path.clone(),
-                size: entry.size,
-                outgoing: false,
-            },
-        );
-
-        let payload = match timeout(CHUNK_TIMEOUT, reader.read_exact_bytes(size)).await {
-            Ok(Ok(payload)) => payload,
-            Ok(Err(error)) => {
-                emit(events.as_ref(), TransferEvent::FileAborted { index });
-                batch_error = Some(error);
-                break;
-            }
-            Err(_) => {
-                emit(events.as_ref(), TransferEvent::FileAborted { index });
-                batch_error = Some(
-                    TransferError::Timeout("sender stalled while sending batch file payload")
-                        .into(),
-                );
+        let payload = match run_cancellable_timeout(
+            CHUNK_TIMEOUT,
+            "sender stalled while sending batch file payload",
+            &mut shutdown,
+            reader.read_exact_bytes(size),
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                batch_error = Some(error.into());
                 break;
             }
         };
 
         let mut expected_digest = [0_u8; DIGEST_LENGTH];
-        if let Err(error) = match timeout(
+        if let Err(error) = run_cancellable_timeout(
             CONTROL_TIMEOUT,
+            "sender stalled before providing file digest",
+            &mut shutdown,
             reader.read_exact_into(&mut expected_digest, TransferError::MissingDigest),
         )
         .await
         {
-            Ok(res) => res,
-            Err(_) => {
-                Err(TransferError::Timeout("sender stalled before providing file digest").into())
-            }
-        } {
-            emit(events.as_ref(), TransferEvent::FileAborted { index });
-            batch_error = Some(error);
+            batch_error = Some(error.into());
             break;
         }
 
         // Verify integrity strictly in memory before touching the filesystem.
         let actual_digest = *blake3::hash(&payload).as_bytes();
         if actual_digest != expected_digest {
-            emit(events.as_ref(), TransferEvent::FileAborted { index });
             batch_error = Some(TransferError::DigestMismatch.into());
             break;
         }
 
-        emit(
-            events.as_ref(),
-            TransferEvent::Progress {
-                index,
-                bytes: entry.size,
-            },
-        );
-
-        if write_tx
-            .send(VerifiedFile {
-                index,
-                relative_path: entry.path.clone(),
-                payload,
-            })
-            .await
-            .is_err()
-        {
+        if cancel_flag.load(Ordering::Acquire) {
+            batch_error = Some(TransferError::Cancelled.into());
             break;
+        }
+        let send_outcome = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => None,
+            sent = write_tx.send(VerifiedFile { index, payload }) => Some(sent),
+        };
+        match send_outcome {
+            None => {
+                batch_error = Some(TransferError::Cancelled.into());
+                break;
+            }
+            Some(Err(_)) => break,
+            Some(Ok(())) => {
+                if let Some(ref metrics) = metrics {
+                    metrics.add_bytes(entry.size);
+                }
+            }
         }
     }
 
+    if batch_error.is_some() {
+        cancel_flag.store(true, Ordering::Release);
+    }
     drop(write_tx);
     let writer_result = writer_task
         .await
         .map_err(|error| TransferError::TaskJoin(error.to_string()))?;
 
     if let Some(error) = batch_error {
-        send_error_and_finish(&mut send, &error.to_string()).await;
+        if !matches!(error, GitlerError::Transfer(TransferError::Cancelled)) {
+            send_error_and_finish(&mut send, &error.to_string()).await;
+        }
         return Err(error);
     }
     if let Err(error) = writer_result {
-        send_error_and_finish(&mut send, &error.to_string()).await;
+        if !matches!(error, GitlerError::Transfer(TransferError::Cancelled)) {
+            send_error_and_finish(&mut send, &error.to_string()).await;
+        }
         return Err(error);
     }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(TransferError::Cancelled.into());
+    }
 
-    timeout(CONTROL_TIMEOUT, write_status_ok(&mut send))
-        .await
-        .map_err(|_| TransferError::Timeout("sender stalled before batch acknowledgement"))??;
+    run_cancellable_timeout(
+        CONTROL_TIMEOUT,
+        "sender stalled before batch acknowledgement",
+        &mut shutdown,
+        write_status_ok(&mut send),
+    )
+    .await?;
     send.finish().map_err(TransferError::ClosedStream)?;
     Ok(())
 }
@@ -796,7 +951,7 @@ impl<'a> ChunkReader<'a> {
         }
     }
 
-    async fn refill(&mut self, eof_error: TransferError) -> Result<(), GitlerError> {
+    async fn refill(&mut self, eof_error: TransferError) -> Result<(), TransferError> {
         let chunk = self
             .stream
             .read_chunk(PIPELINE_CHUNK_SIZE, true)
@@ -811,7 +966,7 @@ impl<'a> ChunkReader<'a> {
         &mut self,
         mut dst: &mut [u8],
         eof_error: TransferError,
-    ) -> Result<(), GitlerError> {
+    ) -> Result<(), TransferError> {
         while !dst.is_empty() {
             if self.buf.is_empty() {
                 let err = match &eof_error {
@@ -828,14 +983,14 @@ impl<'a> ChunkReader<'a> {
         Ok(())
     }
 
-    async fn read_u32_be(&mut self) -> Result<u32, GitlerError> {
+    async fn read_u32_be(&mut self) -> Result<u32, TransferError> {
         let mut bytes = [0_u8; 4];
         self.read_exact_into(&mut bytes, TransferError::EarlyEof)
             .await?;
         Ok(u32::from_be_bytes(bytes))
     }
 
-    async fn read_exact_bytes(&mut self, len: usize) -> Result<Bytes, GitlerError> {
+    async fn read_exact_bytes(&mut self, len: usize) -> Result<Bytes, TransferError> {
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -886,8 +1041,29 @@ fn resolve_verified_parent(
 
 #[cfg(test)]
 mod tests {
-    use super::CompletionTracker;
-    use crate::transfer::TransferError;
+    use std::{
+        net::{Ipv4Addr, SocketAddrV4},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use tokio::{sync::Notify, time::timeout};
+
+    use super::{
+        send_large_file, send_small_file_batch, ActiveWriterTracker, CompletionTracker,
+        SMALL_FILE_THRESHOLD,
+    };
+    use crate::{
+        error::GitlerError,
+        path::SendFile,
+        protocol::{
+            read_stream_kind, read_u32_be, write_status_error, write_status_ok, BATCH_END_SENTINEL,
+            DIGEST_LENGTH,
+        },
+        security::{pinned_client_config, Identity},
+        transfer::{TransferError, TransferMetrics},
+        transport::{create_client_endpoint, create_server_endpoint},
+    };
 
     #[test]
     fn completion_tracker_should_reject_duplicate_and_out_of_range_indices() {
@@ -906,5 +1082,307 @@ mod tests {
         assert!(tracker.claim(1).is_ok());
         tracker.mark_completed(1);
         assert!(tracker.is_complete());
+    }
+
+    #[tokio::test]
+    async fn active_writer_tracker_should_wait_for_detached_blocking_writer_commit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let writers = ActiveWriterTracker::new();
+        let tracker = Arc::new(CompletionTracker::new(1));
+        let entered = Arc::new(Notify::new());
+        let entered_signal = Arc::clone(&entered);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let async_writers = Arc::clone(&writers);
+        let async_tracker = Arc::clone(&tracker);
+        let async_task = tokio::spawn(async move {
+            let writer_guard = async_writers.enter();
+            let blocking = tokio::task::spawn_blocking(move || {
+                let _writer_guard = writer_guard;
+                entered_signal.notify_one();
+                let _ = release_rx.recv();
+                async_tracker.mark_completed(1);
+            });
+            let _ = blocking.await;
+        });
+
+        timeout(Duration::from_secs(2), entered.notified()).await?;
+        assert_eq!(writers.active_count(), 1);
+        assert_eq!(tracker.completed(), 0);
+
+        async_task.abort();
+        let _ = async_task.await;
+
+        let mut settle_fut = std::pin::pin!(writers.wait_all_settled());
+        assert!(
+            timeout(Duration::from_millis(50), &mut settle_fut)
+                .await
+                .is_err(),
+            "wait_all_settled must block until the detached blocking writer drops its guard"
+        );
+        assert_eq!(writers.active_count(), 1);
+        assert_eq!(tracker.completed(), 0);
+
+        release_tx.send(())?;
+        timeout(Duration::from_secs(2), &mut settle_fut).await?;
+        assert_eq!(writers.active_count(), 0);
+        assert_eq!(tracker.completed(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_small_file_batch_should_only_commit_after_ack(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut items = Vec::new();
+        let mut expected_bytes = 0_u64;
+        for idx in 0..3usize {
+            let path = tmp.path().join(format!("f{idx}.txt"));
+            let data = format!("batch-payload-{idx}");
+            expected_bytes += data.len() as u64;
+            std::fs::write(&path, &data)?;
+            items.push((
+                idx,
+                SendFile {
+                    source_path: path,
+                    relative_path: format!("f{idx}.txt"),
+                    size: data.len() as u64,
+                },
+            ));
+        }
+
+        // Case 1: rejected ACK leaves files_committed at 0.
+        {
+            let identity = Identity::generate()?;
+            let server_ep = create_server_endpoint(
+                identity.server_config,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            )?;
+            let addr = server_ep.local_addr()?;
+            let client_ep = create_client_endpoint(
+                pinned_client_config(identity.fingerprint)?,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            )?;
+
+            let received_all = Arc::new(Notify::new());
+            let received_signal = Arc::clone(&received_all);
+            let release_ack = Arc::new(Notify::new());
+            let release_signal = Arc::clone(&release_ack);
+            let server = tokio::spawn(async move {
+                let conn = server_ep
+                    .accept()
+                    .await
+                    .ok_or(TransferError::EndpointClosed)?
+                    .await
+                    .map_err(TransferError::Connection)?;
+                let (mut s_send, mut s_recv) =
+                    conn.accept_bi().await.map_err(TransferError::Connection)?;
+                let _kind = read_stream_kind(&mut s_recv).await?;
+                let mut reader = super::ChunkReader::new(&mut s_recv);
+                for _ in 0..3usize {
+                    let index = reader.read_u32_be().await?;
+                    let len = format!("batch-payload-{index}").len();
+                    let _ = reader.read_exact_bytes(len).await?;
+                    let mut digest = [0_u8; DIGEST_LENGTH];
+                    reader
+                        .read_exact_into(&mut digest, TransferError::MissingDigest)
+                        .await?;
+                }
+                assert_eq!(reader.read_u32_be().await?, BATCH_END_SENTINEL);
+                received_signal.notify_one();
+                release_signal.notified().await;
+                write_status_error(&mut s_send, "simulated digest mismatch").await?;
+                s_send.finish().map_err(TransferError::ClosedStream)?;
+                let _ = timeout(Duration::from_secs(2), s_send.stopped()).await;
+                Ok::<_, GitlerError>(())
+            });
+
+            let client_conn = client_ep.connect(addr, "gitler.local")?.await?;
+            let (c_send, c_recv) = client_conn.open_bi().await?;
+            let metrics = Arc::new(TransferMetrics::new());
+            let sender_metrics = Arc::clone(&metrics);
+            let items_clone = items.clone();
+            let sender = tokio::spawn(async move {
+                send_small_file_batch(items_clone, c_send, c_recv, Some(sender_metrics)).await
+            });
+
+            timeout(Duration::from_secs(5), received_all.notified()).await?;
+            tokio::task::yield_now().await;
+            let mid = metrics.snapshot();
+            assert_eq!(mid.bytes_transferred, expected_bytes);
+            assert_eq!(mid.bytes_committed, 0);
+            assert_eq!(mid.files_committed, 0);
+            assert_eq!(mid.active_streams, 1);
+            assert!(mid.sampled_file_index.is_some());
+
+            release_ack.notify_one();
+            let err = timeout(Duration::from_secs(5), sender).await??.unwrap_err();
+            assert!(matches!(
+                err,
+                GitlerError::Transfer(TransferError::Rejected { .. })
+            ));
+            timeout(Duration::from_secs(5), server).await???;
+            let after = metrics.snapshot();
+            assert_eq!(after.bytes_committed, 0);
+            assert_eq!(after.files_committed, 0);
+            assert_eq!(after.active_streams, 0);
+            client_ep.close(0_u32.into(), b"done");
+        }
+
+        // Case 2: OK ACK increments files_committed to the batch size.
+        {
+            let identity = Identity::generate()?;
+            let server_ep = create_server_endpoint(
+                identity.server_config,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            )?;
+            let addr = server_ep.local_addr()?;
+            let client_ep = create_client_endpoint(
+                pinned_client_config(identity.fingerprint)?,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            )?;
+
+            let received_all = Arc::new(Notify::new());
+            let received_signal = Arc::clone(&received_all);
+            let release_ack = Arc::new(Notify::new());
+            let release_signal = Arc::clone(&release_ack);
+            let server = tokio::spawn(async move {
+                let conn = server_ep
+                    .accept()
+                    .await
+                    .ok_or(TransferError::EndpointClosed)?
+                    .await
+                    .map_err(TransferError::Connection)?;
+                let (mut s_send, mut s_recv) =
+                    conn.accept_bi().await.map_err(TransferError::Connection)?;
+                let _kind = read_stream_kind(&mut s_recv).await?;
+                let mut reader = super::ChunkReader::new(&mut s_recv);
+                for _ in 0..3usize {
+                    let index = reader.read_u32_be().await?;
+                    let len = format!("batch-payload-{index}").len();
+                    let _ = reader.read_exact_bytes(len).await?;
+                    let mut digest = [0_u8; DIGEST_LENGTH];
+                    reader
+                        .read_exact_into(&mut digest, TransferError::MissingDigest)
+                        .await?;
+                }
+                assert_eq!(reader.read_u32_be().await?, BATCH_END_SENTINEL);
+                received_signal.notify_one();
+                release_signal.notified().await;
+                write_status_ok(&mut s_send).await?;
+                s_send.finish().map_err(TransferError::ClosedStream)?;
+                let _ = timeout(Duration::from_secs(2), s_send.stopped()).await;
+                Ok::<_, GitlerError>(())
+            });
+
+            let client_conn = client_ep.connect(addr, "gitler.local")?.await?;
+            let (c_send, c_recv) = client_conn.open_bi().await?;
+            let metrics = Arc::new(TransferMetrics::new());
+            let sender_metrics = Arc::clone(&metrics);
+            let sender = tokio::spawn(async move {
+                send_small_file_batch(items, c_send, c_recv, Some(sender_metrics)).await
+            });
+
+            timeout(Duration::from_secs(5), received_all.notified()).await?;
+            tokio::task::yield_now().await;
+            assert_eq!(metrics.snapshot().bytes_transferred, expected_bytes);
+            assert_eq!(metrics.snapshot().bytes_committed, 0);
+            assert_eq!(metrics.snapshot().files_committed, 0);
+
+            release_ack.notify_one();
+            timeout(Duration::from_secs(5), sender).await???;
+            timeout(Duration::from_secs(5), server).await???;
+            let after = metrics.snapshot();
+            assert_eq!(after.bytes_committed, expected_bytes);
+            assert_eq!(after.files_committed, 3);
+            assert_eq!(after.active_streams, 0);
+            client_ep.close(0_u32.into(), b"done");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_large_file_should_only_commit_after_ack() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let payload = vec![0x33_u8; SMALL_FILE_THRESHOLD as usize];
+        let path = tmp.path().join("big.bin");
+        std::fs::write(&path, &payload)?;
+        let file = SendFile {
+            source_path: path,
+            relative_path: "big.bin".to_owned(),
+            size: payload.len() as u64,
+        };
+
+        let identity = Identity::generate()?;
+        let server_ep = create_server_endpoint(
+            identity.server_config,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        )?;
+        let addr = server_ep.local_addr()?;
+        let client_ep = create_client_endpoint(
+            pinned_client_config(identity.fingerprint)?,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        )?;
+
+        let received_all = Arc::new(Notify::new());
+        let received_signal = Arc::clone(&received_all);
+        let release_ack = Arc::new(Notify::new());
+        let release_signal = Arc::clone(&release_ack);
+        let expected_len = payload.len();
+        let server = tokio::spawn(async move {
+            let conn = server_ep
+                .accept()
+                .await
+                .ok_or(TransferError::EndpointClosed)?
+                .await
+                .map_err(TransferError::Connection)?;
+            let (mut s_send, mut s_recv) =
+                conn.accept_bi().await.map_err(TransferError::Connection)?;
+            let _kind = read_stream_kind(&mut s_recv).await?;
+            let _index = read_u32_be(&mut s_recv).await?;
+            let mut reader = super::ChunkReader::new(&mut s_recv);
+            let _ = reader.read_exact_bytes(expected_len).await?;
+            let mut digest = [0_u8; DIGEST_LENGTH];
+            reader
+                .read_exact_into(&mut digest, TransferError::MissingDigest)
+                .await?;
+            received_signal.notify_one();
+            release_signal.notified().await;
+            write_status_error(&mut s_send, "rejected").await?;
+            s_send.finish().map_err(TransferError::ClosedStream)?;
+            let _ = timeout(Duration::from_secs(2), s_send.stopped()).await;
+            Ok::<_, GitlerError>(())
+        });
+
+        let client_conn = client_ep.connect(addr, "gitler.local")?.await?;
+        let (c_send, c_recv) = client_conn.open_bi().await?;
+        let metrics = Arc::new(TransferMetrics::new());
+        let sender_metrics = Arc::clone(&metrics);
+        let sender = tokio::spawn(async move {
+            send_large_file(0, &file, c_send, c_recv, Some(sender_metrics)).await
+        });
+
+        timeout(Duration::from_secs(5), received_all.notified()).await?;
+        tokio::task::yield_now().await;
+        let mid = metrics.snapshot();
+        assert_eq!(mid.bytes_transferred, expected_len as u64);
+        assert_eq!(mid.bytes_committed, 0);
+        assert_eq!(mid.files_committed, 0);
+        assert_eq!(mid.active_streams, 1);
+
+        release_ack.notify_one();
+        let err = timeout(Duration::from_secs(5), sender).await??.unwrap_err();
+        assert!(matches!(
+            err,
+            GitlerError::Transfer(TransferError::Rejected { .. })
+        ));
+        timeout(Duration::from_secs(5), server).await???;
+        let after = metrics.snapshot();
+        assert_eq!(after.bytes_committed, 0);
+        assert_eq!(after.files_committed, 0);
+        assert_eq!(after.active_streams, 0);
+        client_ep.close(0_u32.into(), b"done");
+        Ok(())
     }
 }

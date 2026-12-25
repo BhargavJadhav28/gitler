@@ -4,6 +4,34 @@ All notable changes to `gitler` are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Breaking Changes (Rust Library API — wire protocol remains `v3` / `gitler/3`)
+- Marked `TransferEvent` as `#[non_exhaustive]`, added `TransferId` correlation across transfer lifecycle events, introduced the `Finalizing` state, and attached shared `Arc<TransferMetrics>` / `Arc<[ManifestEntry]>` payloads on `Approved` and `Prepared`.
+- Updated `ApprovalRequest` to carry `transfer_id: TransferId` and share immutable `Arc<[ManifestEntry]>` instead of cloning manifest entry vectors.
+- Added `approval_timeout: Option<Duration>` to `ReceiveOptions` and `ConnectionConfig`.
+- Wire protocol remains **`v3` (`gitler/3`)** — `gitler v0.3.0` is fully wire-compatible with `gitler v0.2.0` peers.
+
+### TUI & UX Overhaul
+- Replaced `indicatif` with an optional, default-enabled `tui` Cargo feature built on Ratatui `0.30` and Crossterm `0.29` (with `futures-util`, `unicode-segmentation`, and `unicode-width`). Use `--no-default-features` for library-only or plain CLI builds without TUI dependencies.
+- Added orthogonal 3-axis `RuntimePolicy` (`OutputContract`, `Presentation`, `Interaction`) plus global `--plain` (and `GITLER_PLAIN=1`), `--ascii`, `NO_COLOR`, `CLICOLOR=0`, `CLICOLOR_FORCE`, `GITLER_THEME=dark|light`, `TERM=dumb`, and UTF-8 locale detection, with adaptive TrueColor / ANSI-16 / Plain theming (`src/ui/theme.rs`).
+- Added fullscreen `gitler receive` cockpit (`src/ui/receive_ui.rs`) with a cancellation-safe `ApprovalBroker` queue, explicit `ApprovalFocus::Barrier` (`Disconnected` / `NextQueued`) transitions, `>= 30×10` acceptance viewport guard, virtualized scrollable/filterable/sortable `ManifestInspector` (lazy `Option<Vec<u32>>` indices memory-safe up to 1,000,000 files, with `←`/`→` horizontal path pan and scrollable `p` full-path inspect modal), concurrent multi-transfer tracking, bounded session history, toggleable throughput sparkline details (`d`), sanitized log drawer (`l`), grouped 64-hex fingerprint modal (`f`), local IPv4 cycling (`i`), explicit opt-in OSC 52 direct-connect copy (`c`, emitting `gitler send --addr <IP>:<PORT> --fingerprint <64-HEX> -- `), help modal (`?`), and clean permanent exit receipts.
+- Added live streaming mDNS Peer Radar (`src/ui/send_ui.rs`) in `gitler send` with fingerprint-keyed stable focus, fuzzy filtering (`/`), rescan (`r`), and fingerprint modal (`f`), paired with delayed (`200ms`) single-line inline progress (`src/ui/inline.rs`) so fast LAN transfers emit no transient flicker.
+- Added `gitler peers --watch` / `-w` fullscreen monitor (`src/ui/peers_ui.rs`) and live inline scan counter.
+- Added deterministic 3×6 Fingerprint Sigil and 2-word Callsign human recognition aids (`src/ui/identity.rs`, explicitly never a substitute for the full 64-hex fingerprint) with honest trust provenance labels (`Encrypted · Discovery fingerprint matched` vs `Encrypted · Pinned fingerprint`).
+- Updated `gitler doctor` wording for truthful diagnostics (noting mDNS daemon start/stop does not test LAN peer discovery and reporting granted UDP buffer sizes), explicitly labeled `max_total_size` as `per transfer`, and added sanitized top-level error formatting (`format_cli_error`).
+- Extended terminal sanitization (`src/ui/sanitize.rs`) with `sanitize_for_inspection`, rendering exact `[ESC]` and `[U+XXXX]` markers (escaping literal `[ESC]` and `[U+` substrings with a leading backslash) and full-manifest ASCII fast-path suspicious-name detection shared across fullscreen and line-oriented approval surfaces so distinct malicious filenames cannot visually collide.
+
+### Performance & Reliability
+- Added lock-free `TransferMetrics` (including `bytes_committed` in `TransferMetricsSnapshot`) with RAII `StreamGuard` and lazy `emit_with` event construction so unobserved transfers avoid event allocation overhead.
+- Bounded `--timeout` on `send` and `peers` to `0..=86400` seconds (24h max).
+- Kept `receive_small_file_batch` writer paths zero-clone over shared `Arc<[ManifestEntry]>` and `Bytes`, suppressing `FileSaved` event floods on transfers larger than 20 files unless info logging is enabled.
+- Added multi-instance `PeerBrowser` / `DiscoveryEvent` state machine (`PeerCatalogue`) and route-based `local_ipv4_candidates()` in `src/discovery.rs`.
+- Added single-subscriber `LogRouter` tracing sink (`src/ui/tracing_sink.rs`) switching atomically between `stderr` and bounded in-memory `LogBuffer`, preventing alternate-screen corruption and keeping machine-mode `--json` stdout pure, flushed per line, and fail-fast on stdout write errors.
+- Added `TerminalGuard` RAII mode restoration with an atomic, deadlock-free chained panic restore hook (`src/ui/terminal.rs`) and Unix `SIGTERM` graceful terminal restoration.
+- Enforced receiver-side `approval_timeout`, `LinePromptBroker` cancellation barrier clearing stale buffered input before prompting the next sender, `ActiveWriterTracker` blocking-writer settlement before terminal accounting, and clean shutdown coordination for interactive and fullscreen approval flows.
+- Expanded `benches/transfer.rs` with `single_256m_metrics`, `small_1000_metrics`, `small_10000_metrics`, and `concurrent_4_recv`, and added real-PTY interactive TUI verification (`tests/pty_tui.rs`).
+
 ## [0.2.0] - 2026-12-24
 
 ### Breaking Changes

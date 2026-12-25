@@ -5,8 +5,7 @@ async fn main() -> ExitCode {
     match gitler::run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("gitler: error: {error:#}");
-            eprintln!("Run `gitler --help` for usage.");
+            eprintln!("{}", gitler::format_cli_error(&error));
             ExitCode::FAILURE
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "gitler"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Zero-configuration local mesh file transfer over mDNS and QUIC"
@@ -13,16 +13,28 @@ keywords = ["filesharing", "mdns", "p2p", "quic"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = [".agents/", "plans/", "docs/", "tests/installers/", "scripts/", "check.sh"]
 
+[features]
+default = ["tui"]
+tui = [
+    "dep:ratatui",
+    "dep:crossterm",
+    "dep:futures-util",
+    "dep:unicode-segmentation",
+    "dep:unicode-width",
+]
+
 [dependencies]
 anyhow = "1.0"
 blake3 = "1"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
 hex = "0.4"
 hostname = "0.4"
-indicatif = "0.18"
 mdns-sd = { version = "0.20.2", default-features = false, features = ["async"] }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "all-widgets", "underline-color"], optional = true }
 rcgen = { version = "0.14.8", default-features = false, features = ["ring"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -33,6 +45,8 @@ thiserror = "2.0"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = { version = "1.12", optional = true }
+unicode-width = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3.20"

@@ -6,8 +6,9 @@ with TLS 1.3 certificate pinning and BLAKE3 integrity verification.
 
 - **Zero-config discovery:** automatic LAN discovery via mDNS (`_gitler._udp.local.`), with fast early-exit matching on `--to` and direct `--addr` + `--fingerprint` bypass when multicast is blocked.
 - **High-throughput QUIC v3 engine (`gitler/3`):** tuned UDP buffers, concurrent large-file streams, persistent small-file batching, streamed manifests (up to 1,000,000 files), and a zero-copy BLAKE3 pipeline.
-- **Safe by default:** interactive transfer approval, human-readable per-file & total size limits, atomic `.part` staging without overwriting existing files, symlink confinement, and ANSI/bidi terminal sanitization.
-- **Single native binary:** zero runtime dependencies, with `--json`, `--quiet`, `--dry-run`, and `gitler doctor`.
+- **Adaptive TUI & terminal UX:** fullscreen `gitler receive` cockpit with cancellation-safe approval queue, virtualized manifest inspector (up to 1,000,000 files), concurrent transfer tracking, session history, throughput sparkline (`d`), sanitized log drawer (`l`), grouped 64-hex fingerprint modal (`f`), opt-in OSC 52 direct-connect copy (`c`), and permanent exit receipts. `gitler send` offers a live streaming mDNS peer radar with fingerprint-keyed stable focus and delayed single-line progress (suppressed for `< 200ms` LAN transfers), plus `gitler peers --watch`.
+- **Safe by default:** interactive transfer approval, human-readable per-file & per-transfer size limits, atomic `.part` staging without overwriting existing files, symlink confinement, and ANSI/bidi/control/invisible terminal sanitization.
+- **Single native binary:** zero runtime dependencies, with `--json`, `--quiet`, `--plain`, `--ascii`, `--dry-run`, and `gitler doctor`. Build with `--no-default-features` to drop optional TUI dependencies.
 
 ## Supported platforms
 
@@ -94,12 +95,12 @@ Get-Content -LiteralPath $installer
 
 ### Install an exact version
 
-Replace `vX.Y.Z` with a published stable tag (for example `v0.2.0`):
+Replace `vX.Y.Z` with a published stable tag (for example `v0.3.0`):
 
 Linux or macOS:
 
 ```sh
-version=v0.2.0
+version=v0.3.0
 curl --proto '=https' --proto-redir '=https' -fsSL \
   "https://github.com/BhargavJadhav28/gitler/releases/download/$version/install.sh" \
   -o install.sh
@@ -109,7 +110,7 @@ sh install.sh --version "$version"
 Windows PowerShell:
 
 ```powershell
-$version = 'v0.2.0'
+$version = 'v0.3.0'
 $installer = Join-Path $env:TEMP 'gitler-install.ps1'
 Invoke-WebRequest `
   -Uri "https://github.com/BhargavJadhav28/gitler/releases/download/$version/install.ps1" `
@@ -157,11 +158,12 @@ sh install.sh --uninstall --remove-path
 gitler receive --output ./Downloads
 ```
 
-2. (Optional) List receivers on your LAN from the sending device:
+2. (Optional) List or live-watch receivers on your LAN from the sending device:
 
 ```sh
 gitler peers
 gitler peers --timeout 5
+gitler peers --watch
 ```
 
 3. Send files or directories (including `.` for the current directory):
@@ -172,9 +174,32 @@ gitler send . --to workstation
 gitler send ./report.pdf ./photos --to workstation
 ```
 
+When `--to` is omitted in an interactive terminal, `gitler send` opens a live
+streaming mDNS peer radar with arrow/`j`/`k` navigation, `/` filtering, `f`
+grouped 64-hex fingerprint inspection, and `r` rescan. Selection focus stays
+pinned to the peer's full 32-byte fingerprint so late arrivals never shift the
+highlight and departing peers clear focus instead of arming another target.
+
 When `--to` matches a receiver's exact 12-hex ID, discovery returns
 immediately; name or ID-prefix matches use a short settle window so ambiguous
 peers are still caught.
+
+Streaming inline progress waits `200ms` before drawing so fast LAN transfers
+finish directly with a clean permanent receipt and no transient flicker.
+
+### Interactive TUI controls
+
+| View | Keybindings |
+| --- | --- |
+| `gitler receive` cockpit | `a` accept, `n`/`x`/`Esc` decline, `Enter` advance after sender disconnect, `/` filter manifest, `s` cycle sort (`original` / `size desc` / `path asc`), `j`/`k`/`↑`/`↓` scroll, `←`/`→` pan selected path horizontally, `p` expand full sanitized path modal, `d` toggle throughput sparkline details, `l` toggle sanitized log drawer, `f` grouped 64-hex fingerprint modal, `i` cycle local IPv4, `c` copy direct-connect command (OSC 52), `?` help, `q`/`Ctrl+C` graceful shutdown |
+| `gitler send` peer radar | `↑`/`↓`/`j`/`k` move focus, `/` filter, `f` fingerprint modal, `r` rescan, `Enter` select, `q`/`Esc`/`Ctrl+C` cancel |
+| `gitler peers --watch` | `↑`/`↓`/`j`/`k` move focus, `/` filter, `f` fingerprint modal, `q`/`Esc`/`Ctrl+C` quit |
+
+Note: the fullscreen receiver cockpit displays a deterministic 3×6 fingerprint
+sigil and 2-word callsign as a **human recognition aid** only. They are never a
+substitute for comparing the full 64-hex SHA-256 fingerprint (press `f` or pass
+`--fingerprint`). Connection trust labels reflect exact provenance:
+`Encrypted · Discovery fingerprint matched` vs `Encrypted · Pinned fingerprint`.
 
 ### Preview & direct connect (without mDNS)
 
@@ -196,7 +221,7 @@ gitler send ./report.pdf --addr 192.168.1.20:4242 --fingerprint <64-hex>
 ### Limits, unattended mode, and scripting
 
 Set size caps using human-readable units (`500MB`, `2GiB`, `1.5TiB`, or raw
-bytes; defaults are `10GiB` per file and `50GiB` total):
+bytes; defaults are `10GiB` per file and `50GiB` per transfer):
 
 ```sh
 gitler receive --once --max-size 2GiB --max-total-size 10GiB --output ./Downloads
@@ -208,11 +233,15 @@ For unattended receiving on a **trusted** local network only:
 gitler receive --accept-all --output ./Downloads
 ```
 
-For scripting and automation:
+For scripting, plain terminals, and automation:
 
-- Pass `--json` to `peers`, `doctor`, `send`, or `receive` (newline-delimited JSON events for `receive`).
+- Pass `--json` to `peers`, `doctor`, `send`, or `receive` (newline-delimited JSON events for `receive`). Conflicts with `--watch` on `peers` and `--quiet` on `send`/`receive`.
 - Pass `-q` / `--quiet` to `send` or `receive` to suppress progress bars and non-error stdout messages (conflicts with `--json`).
-- Pass `-v` (info) or `-vv` (debug) anywhere for diagnostic logs (always written to `stderr` so `--json` stdout stays clean).
+- Pass `--plain` (or set `GITLER_PLAIN=1`) anywhere to force static plain-text output without dynamic TUI rendering.
+- Pass `--ascii` anywhere to use pure ASCII glyphs instead of Unicode box-drawing and icons.
+- Respects `NO_COLOR`, `CLICOLOR=0`, `CLICOLOR_FORCE`, `TERM=dumb` (static plain ASCII), and non-UTF-8 locales automatically.
+- Set `GITLER_THEME=dark` or `GITLER_THEME=light` to override background polarity detection (otherwise auto-detected from `COLORFGBG` or kept legible on both backgrounds); adapts automatically between TrueColor, ANSI-16, and plain output.
+- Pass `-v` (info) or `-vv` (debug) anywhere for diagnostic logs (written to `stderr` outside fullscreen mode so `--json` stdout stays clean; captured in the sanitized `l` log drawer in fullscreen mode).
 
 ### Local diagnostics
 
@@ -222,17 +251,20 @@ gitler doctor --json
 ```
 
 Checks `gitler` version, protocol (`v3 / gitler/3`), granted UDP `SO_RCVBUF` /
-`SO_SNDBUF` sizes, mDNS daemon health, local non-loopback IPv4 addresses, and
-firewall port requirements.
+`SO_SNDBUF` sizes, local mDNS daemon start/stop health (does not test LAN peer
+discovery), route-based local IPv4 address candidates, and firewall port
+requirements.
 
 ### Command reference
 
+Global flags: `-v` / `-vv` (verbose logging), `--plain` (disable dynamic TUI / force static text; env: `GITLER_PLAIN=1`), `--ascii` (pure ASCII glyphs).
+
 | Command | Key flags (defaults) | Purpose |
 | --- | --- | --- |
-| `gitler receive` | `-o, --output <DIR>` (`.`), `-n, --name <NAME>` (hostname), `--once`, `--accept-all`, `--max-size <SIZE>` (`10GiB`), `--max-total-size <SIZE>` (`50GiB`), `--bind <IPV4>` (`0.0.0.0`), `--port <PORT>` (`0`), `--json`, `-q, --quiet` | Advertise this device over mDNS and receive QUIC transfers |
-| `gitler send <PATH>...` | `-t, --to <NAME_OR_ID>`, `--timeout <SECS>` (`3`), `--dry-run`, `--addr <IP:PORT>` + `--fingerprint <64-HEX>`, `--json`, `-q, --quiet` | Send one or more files or directories |
-| `gitler peers` | `-t, --timeout <SECS>` (`3`), `--json` | Scan the local network for compatible receivers |
-| `gitler doctor` | `--json` | Run read-only local network, UDP buffer, and mDNS diagnostics |
+| `gitler receive` | `-o, --output <DIR>` (`.`), `-n, --name <NAME>` (hostname), `--once`, `--accept-all`, `--max-size <SIZE>` (`10GiB`), `--max-total-size <SIZE>` (`50GiB` per transfer), `--bind <IPV4>` (`0.0.0.0`), `--port <PORT>` (`0`), `--json`, `-q, --quiet` | Advertise this device over mDNS and receive QUIC transfers |
+| `gitler send <PATH>...` | `-t, --to <NAME_OR_ID>`, `--timeout <SECS>` (`3`, max `86400`), `--dry-run`, `--addr <IP:PORT>` + `--fingerprint <64-HEX>`, `--json`, `-q, --quiet` | Send one or more files or directories |
+| `gitler peers` | `-t, --timeout <SECS>` (`3`, max `86400`), `-w, --watch`, `--json` | Scan once or live-monitor compatible receivers on the local network |
+| `gitler doctor` | `--json` | Run read-only local network, UDP buffer, and mDNS daemon diagnostics |
 
 Run `gitler --help` or `gitler <subcommand> --help` for full details.
 
@@ -253,8 +285,10 @@ Run `gitler --help` or `gitler <subcommand> --help` for full details.
 
 - **Transport & identity:** TLS 1.3 over QUIC (preferring `TLS13_AES_128_GCM_SHA256`). Senders pin the receiver's exact 32-byte SHA-256 certificate fingerprint advertised over mDNS or passed via `--fingerprint`.
 - **Integrity & atomicity:** Every file is verified with a **BLAKE3** digest before publication. Incoming data is written to hidden sibling `.part` files (cleaned up automatically on error or cancellation) and published atomically without overwriting existing files (colliding names receive ` (1)`, ` (2)`, ... suffixes).
-- **Filesystem & terminal safety:** Destination paths enforce symlink confinement at every parent component and reject traversal, backslashes, Windows reserved device names, and file/directory prefix collisions (`foo` vs `foo/bar`). Peer and file names are stripped of ANSI escape codes, control characters, and Unicode bidi overrides before terminal display.
-- **Trust boundary:** mDNS itself is unauthenticated, so avoid sending sensitive files on hostile networks without out-of-band fingerprint verification (`--addr` + `--fingerprint`). Use `--accept-all` only on trusted LANs.
+- **Filesystem & terminal safety:** Destination paths enforce symlink confinement at every parent component and reject traversal, backslashes, Windows reserved device names, and file/directory prefix collisions (`foo` vs `foo/bar`). Peer names, file paths, logs, and top-level error output are stripped of ANSI/VT escape sequences, C0/C1 control characters, Unicode bidi overrides, and invisible format characters; inside the approval inspector they are replaced with exact `[ESC]` and `[U+XXXX]` markers (escaping literal `[ESC]` and `[U+` substrings with a leading backslash) so distinct malicious filenames cannot visually collide.
+- **Approval & shutdown safety:** Interactive approval pauses behind explicit transition barriers on sender disconnect or before promoting the next queued request (requiring explicit `Enter` in fullscreen mode or clearing stale buffered input on line-oriented prompts) and blocks fullscreen acceptance below `30x10` while keeping the scrollable `p` full-path modal and decline keys usable. On Unix, `SIGTERM` triggers the same graceful shutdown and terminal restoration path as `SIGINT`.
+- **Clipboard safety (OSC 52):** Direct-connect copy (`c` in `gitler receive`) is strictly opt-in, disabled outside fullscreen human mode or when `TERM=dumb`, validated as printable ASCII (≤ 512 bytes), and emits only `gitler send --addr <IP>:<PORT> --fingerprint <64-HEX> -- ` (validated IPv4, numeric port, lowercase hex fingerprint, and trailing `-- ` positional separator — never untrusted device names or paths).
+- **Trust boundary & recognition aids:** mDNS itself is unauthenticated, so avoid sending sensitive files on hostile networks without out-of-band fingerprint verification (`--addr` + `--fingerprint`). Deterministic fingerprint sigils and 2-word callsigns are low-entropy **human recognition aids** and never substitute for comparing the full 64-hex fingerprint. Use `--accept-all` only on trusted LANs.
 
 ### Verify release downloads
 
@@ -307,9 +341,16 @@ cargo build --all-features --locked
 # Optimized release build (target/release/gitler)
 cargo build --release --all-features --locked
 
+# Build library + plain CLI without optional TUI dependencies (ratatui/crossterm)
+cargo build --no-default-features --locked
+
 # Install the locally built binary onto your Cargo PATH (~/.cargo/bin/gitler)
 cargo install --path . --locked
 ```
+
+Cargo features:
+- `tui` (default): enables Ratatui `0.30` / Crossterm `0.29` fullscreen cockpits, live peer radar, `peers --watch`, delayed single-line inline progress, and ANSI/box-drawing static cards.
+- `--no-default-features`: keeps the core library, JSON/NDJSON machine output, plain CLI fallbacks, and line-oriented approval without pulling in TUI crates.
 
 ### Run locally end-to-end with `cargo run`
 
@@ -340,12 +381,13 @@ cargo run --release -- send ./README.md --addr 127.0.0.1:<PORT> --fingerprint <6
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 
-# Run the entire Rust test suite (86 unit + 22 integration/adversarial/CLI tests)
+# Run the entire Rust test suite (unit, integration, adversarial, CLI E2E, and PTY TUI tests)
 cargo test --all-features --locked
 
-# Run only unit tests or only integration/adversarial tests
+# Run only unit tests or specific integration suites
 cargo test --lib --locked
 cargo test --test integration --locked
+cargo test --test pty_tui --locked
 
 # Verify rustdoc builds with zero warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
@@ -376,33 +418,52 @@ Run the zero-dependency empirical benchmark harness ([`benches/transfer.rs`](ben
 cargo bench --bench transfer --locked
 ```
 
-Measures end-to-end loopback performance in `/dev/shm` (falling back to temp dir) for:
-- `single_256m`: 256 MiB single-file throughput (MiB/s) + Linux UDP `RcvbufErrors` delta
-- `small_200` / `small_1000`: batched small-file throughput (`files/s`)
+Measures end-to-end loopback performance in `/dev/shm` when at least `768 MiB` is free (falling back to temp dir) for:
+- `single_256m` / `single_256m_metrics`: 256 MiB single-file throughput (MiB/s) + Linux UDP `RcvbufErrors` delta, comparing unobserved vs active `EventSink` + 20 Hz `TransferMetrics` sampling on both sender and receiver (awaiting observer drain inside the timed window)
+- `small_200` / `small_1000` / `small_1000_metrics`: batched small-file throughput (`files/s`) including live telemetry verification (zero `FileSaved` flood above 20 files)
+- `small_10000_metrics`: 10,000 × 1 KiB small-file batch stress test with active `EventSink` + 20 Hz sampler
 - `tiny_4k`: 4 KiB end-to-end connect + transfer + close latency
 - `dir_walk_2000`: nested directory traversal speed
+- `concurrent_4_recv`: 4 simultaneous 64 MiB loopback senders into 1 receiver with shared `EventSink` + 20 Hz sampler, verifying aggregate throughput and `transfer_id` isolation
 
 ### Repository layout
 
 ```text
 src/
-  main.rs              # Thin CLI entry point
-  lib.rs               # Public library API, CLI command dispatch, and `doctor`
-  cli.rs               # Clap argument model, human byte-size & fingerprint parsers
-  ui.rs                # Aggregate progress UI, JSON output, terminal sanitization, approval
-  error.rs             # Unified `GitlerError` hierarchy
-  discovery.rs         # mDNS advertisement, early-exit browse, LAN IPv4 ranking
-  security.rs          # Ephemeral TLS 1.3 identity, cipher prefs, SHA-256 pinning
-  transport.rs         # `socket2` UDP buffer tuning and LAN QUIC `TransportConfig`
-  protocol.rs          # Protocol v3 (`gitler/3`) streamed manifests & binary stream headers
-  path.rs              # Fast walker, path validation, symlink confinement, atomic `StagedFile`
-  transfer/            # UI-agnostic sender, receiver, and 3-stage zero-copy BLAKE3 pipeline
-benches/transfer.rs    # Empirical loopback benchmark harness
-tests/integration.rs   # Behavioral, adversarial QUIC/FS, lifecycle, and CLI E2E tests
-tests/installers/      # POSIX installer & SHA256SUMS manifest fixture tests
+  main.rs                    # Thin CLI entry point with sanitized top-level error formatting
+  lib.rs                     # Public library API, CLI command dispatch, and `doctor`
+  cli.rs                     # Clap argument model (`--plain`, `--ascii`, `peers --watch`), parsers
+  error.rs                   # Unified `GitlerError` hierarchy
+  discovery.rs               # mDNS advertisement, streaming `PeerBrowser`, IPv4 ranking/candidates
+  security.rs                # Ephemeral TLS 1.3 identity, cipher prefs, SHA-256 pinning
+  transport.rs               # `socket2` UDP buffer tuning and LAN QUIC `TransportConfig`
+  protocol.rs                # Protocol v3 (`gitler/3`) streamed manifests & binary stream headers
+  path.rs                    # Fast walker, path validation, symlink confinement, atomic `StagedFile`
+  transfer/                  # UI-agnostic sender, receiver, metrics, and 3-stage BLAKE3 pipeline
+  ui/
+    mod.rs                   # Always-on core vs `feature = "tui"` module boundary
+    policy.rs                # Orthogonal 3-axis `RuntimePolicy` & env/TTY detection
+    sanitize.rs              # Plain & inspection-marker (`[esc]`/`[bidi]`/`[ctrl]`/`[zw]`) sanitizer
+    identity.rs              # Short ID, callsign, sigil crest, grouped fingerprint, `TrustCopy`
+    telemetry.rs             # Unit formatters & `tui`-gated EWMA/ETA/sparkline tracker
+    tracing_sink.rs          # Single-subscriber `LogRouter` (stderr vs bounded `LogBuffer`)
+    approval.rs              # `LineApprovalHandler` + `tui`-gated cancellation-safe `ApprovalBroker`
+    machine.rs               # JSON/NDJSON stdout formatters and plain-text fallbacks
+    terminal.rs              # `TerminalGuard` RAII, panic hook, OSC 52 helper (`feature = "tui"`)
+    theme.rs                 # Adaptive TrueColor/ANSI-16/Plain theme (`GITLER_THEME`) & glyphs (`feature = "tui"`)
+    inline.rs                # Delayed single-line progress & permanent receipts (`feature = "tui"`)
+    manifest_inspector.rs    # Virtualized manifest sort/filter/summary (`feature = "tui"`)
+    static_views.rs          # `doctor`, `--dry-run`, `peers`, and error blocks (`feature = "tui"`)
+    send_ui.rs               # Live streaming `gitler send` peer radar (`feature = "tui"`)
+    peers_ui.rs              # Inline scan & fullscreen `peers --watch` (`feature = "tui"`)
+    receive_ui.rs            # Fullscreen `gitler receive` cockpit (`feature = "tui"`)
+benches/transfer.rs          # Empirical loopback, telemetry, and concurrency benchmark harness
+tests/integration.rs         # Behavioral, adversarial QUIC/FS, lifecycle, and CLI E2E tests
+tests/pty_tui.rs             # Real-PTY interactive TUI, resize, cleanup, and plain-mode tests
+tests/installers/            # POSIX installer & SHA256SUMS manifest fixture tests
 install.sh, install.ps1
-docs/architecture.md   # Architecture, wire flow, and security design
-docs/release.md        # Maintainer release checklist
+docs/architecture.md         # Architecture, wire flow, and security design
+docs/release.md              # Maintainer release checklist
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for architecture details and
