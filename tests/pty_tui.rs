@@ -120,7 +120,13 @@ class PtyProcess:
 
         def setup_ctty():
             os.setsid()
-            fcntl.ioctl(self.slave_fd, termios.TIOCSCTTY, 0)
+            # On macOS (BSD PTYs), TIOCSCTTY causes the kernel to revoke() slave_fd
+            # when the session leader exits, making post-exit tcgetattr(slave_fd)
+            # fail with ENOTTY. Skipping TIOCSCTTY on darwin preserves live post-exit
+            # termios inspection while keeping stdin/stdout/stderr on the PTY slave
+            # and preserving an isolated process group for SIGWINCH/SIGINT/SIGTERM.
+            if sys.platform != "darwin":
+                fcntl.ioctl(self.slave_fd, termios.TIOCSCTTY, 0)
 
         self.proc = subprocess.Popen(
             argv,
@@ -174,6 +180,16 @@ class PtyProcess:
             chunk = self.read_some(min(0.05, remaining))
             if not chunk and self.proc.poll() is not None:
                 break
+
+    def pump_sleep(self, duration):
+        """Sleeps for `duration` seconds while continuously draining `master_fd`
+        so small BSD/macOS PTY output buffers (1 KiB TTYHOG) never block the child."""
+        end = time.monotonic() + duration
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            self.read_some(min(0.02, remaining))
 
     def write(self, data):
         os.write(self.master_fd, data)
@@ -244,7 +260,21 @@ def extract_direct_connect(p):
     assert target is not None, f"unexpected direct-connect command: {cmd_text!r}"
     return target.group(1), target.group(2)
 
-def wait_process_exit(proc, timeout=10.0, desc="helper"):
+def wait_process_exit(proc, timeout=10.0, desc="helper", pty_proc=None):
+    if pty_proc is not None:
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                out, err = proc.communicate()
+                raise AssertionError(
+                    f"timed out waiting for {desc}; stdout={out!r} stderr={err!r} "
+                    f"pty_screen={strip_ansi(bytes(pty_proc.buf))!r}"
+                )
+            pty_proc.read_some(min(0.02, remaining))
+        out, err = proc.communicate(timeout=2.0)
+        return proc.returncode, out, err
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err
@@ -761,8 +791,7 @@ try:
 
     # Simulate operator finishing typing 'a' right after A disconnected.
     p.write(b"a")
-    time.sleep(0.4)
-    p.drain(0.05)
+    p.pump_sleep(0.45)
     assert sender_b.poll() is None, "carryover 'a' accepted sender B while paused on DisconnectedNotice"
     assert not os.path.exists(os.path.join(out_dir, "second-b.txt")), "second-b.txt written on carryover 'a'"
 
@@ -774,10 +803,12 @@ try:
         timeout=5.0,
         desc="sender B focused after Enter",
     )
-    time.sleep(0.45)
+    p.pump_sleep(0.45)
     p.write(b"a")
 
-    send_b_rc, send_b_out, send_b_err = wait_process_exit(sender_b, timeout=10.0, desc="sender B accept")
+    send_b_rc, send_b_out, send_b_err = wait_process_exit(
+        sender_b, timeout=10.0, desc="sender B accept", pty_proc=p
+    )
     sender_b = None
     assert send_b_rc == 0, f"expected sender B rc=0, got {{send_b_rc}}; out={{send_b_out!r}} err={{send_b_err!r}}"
 
@@ -867,15 +898,16 @@ try:
     )
 
     # Wait past the 350ms arm delay for A, then send two 'a' keypresses together.
-    time.sleep(0.45)
+    p.pump_sleep(0.45)
     p.write(b"aa")
 
-    send_a_rc, send_a_out, send_a_err = wait_process_exit(sender_a, timeout=10.0, desc="sender A accept")
+    send_a_rc, send_a_out, send_a_err = wait_process_exit(
+        sender_a, timeout=10.0, desc="sender A accept", pty_proc=p
+    )
     sender_a = None
     assert send_a_rc == 0, f"expected sender A rc=0, got {{send_a_rc}}; out={{send_a_out!r}} err={{send_a_err!r}}"
 
-    time.sleep(0.5)
-    p.drain(0.05)
+    p.pump_sleep(0.55)
     assert sender_b.poll() is None, "double 'aa' keypress accepted sender B without arm delay"
     assert not os.path.exists(os.path.join(out_dir, "batch-b.txt")), "batch-b.txt written by double 'aa'"
     screen_after_aa = strip_ansi(bytes(p.buf))
@@ -890,7 +922,9 @@ try:
         desc="sender B focused after Enter",
     )
     p.write(b"n")
-    send_b_rc, _out, _err = wait_process_exit(sender_b, timeout=10.0, desc="sender B decline")
+    send_b_rc, _out, _err = wait_process_exit(
+        sender_b, timeout=10.0, desc="sender B decline", pty_proc=p
+    )
     sender_b = None
     assert send_b_rc != 0, f"expected sender B non-zero on decline, got {{send_b_rc}}"
 
@@ -1555,11 +1589,13 @@ try:
     )
 
     # Wait past APPROVAL_ARM_DELAY so A is armed, then send 'aja' in one write.
-    time.sleep(0.45)
+    p.pump_sleep(0.45)
     mark_aja = len(p.buf)
     p.write(b"aja")
 
-    send_a_rc, send_a_out, send_a_err = wait_process_exit(sender_a, timeout=10.0, desc="sender A accept")
+    send_a_rc, send_a_out, send_a_err = wait_process_exit(
+        sender_a, timeout=10.0, desc="sender A accept", pty_proc=p
+    )
     sender_a = None
     assert send_a_rc == 0, f"expected sender A rc=0, got {{send_a_rc}}; out={{send_a_out!r}} err={{send_a_err!r}}"
     assert os.path.exists(os.path.join(out_dir, "one-a.txt")), "one-a.txt missing after sender A exit 0"
@@ -1573,10 +1609,9 @@ try:
     assert not os.path.exists(os.path.join(out_dir, "one-b.txt")), "one-b.txt written by 'aja'"
 
     # Wait longer than APPROVAL_ARM_DELAY and send another 'a'; barrier must still block it.
-    time.sleep(0.5)
+    p.pump_sleep(0.5)
     p.write(b"a")
-    time.sleep(0.25)
-    p.drain(0.05)
+    p.pump_sleep(0.3)
     assert sender_b.poll() is None, "delayed 'a' accepted sender B while on NextQueued barrier"
     assert not os.path.exists(os.path.join(out_dir, "one-b.txt")), "one-b.txt written by delayed 'a'"
 
@@ -1588,7 +1623,9 @@ try:
         desc="sender B focused after Enter",
     )
     p.write(b"n")
-    send_b_rc, _out, _err = wait_process_exit(sender_b, timeout=10.0, desc="sender B decline")
+    send_b_rc, _out, _err = wait_process_exit(
+        sender_b, timeout=10.0, desc="sender B decline", pty_proc=p
+    )
     sender_b = None
     assert send_b_rc != 0, f"expected sender B non-zero on decline, got {{send_b_rc}}"
     assert not os.path.exists(os.path.join(out_dir, "one-b.txt")), "one-b.txt written after decline"
@@ -1696,10 +1733,9 @@ try:
     )
 
     # Wait longer than APPROVAL_ARM_DELAY and send 'a'; barrier must block acceptance.
-    time.sleep(0.5)
+    p.pump_sleep(0.5)
     p.write(b"a")
-    time.sleep(0.3)
-    p.drain(0.05)
+    p.pump_sleep(0.35)
     assert sender_b.poll() is None, "late sender B accepted while behind disconnect barrier"
     assert not os.path.exists(os.path.join(out_dir, "late-b.txt")), "late-b.txt written behind disconnect barrier"
 
@@ -1711,10 +1747,12 @@ try:
         timeout=5.0,
         desc="late sender B focused after Enter",
     )
-    time.sleep(0.45)
+    p.pump_sleep(0.45)
     p.write(b"a")
 
-    send_b_rc, send_b_out, send_b_err = wait_process_exit(sender_b, timeout=10.0, desc="late sender B accept")
+    send_b_rc, send_b_out, send_b_err = wait_process_exit(
+        sender_b, timeout=10.0, desc="late sender B accept", pty_proc=p
+    )
     sender_b = None
     assert send_b_rc == 0, f"expected late sender B rc=0, got {{send_b_rc}}; out={{send_b_out!r}} err={{send_b_err!r}}"
 
@@ -1964,10 +2002,9 @@ try:
     )
 
     # Accept must be blocked below 30x10 even after APPROVAL_ARM_DELAY.
-    time.sleep(0.45)
+    p.pump_sleep(0.45)
     p.write(b"a")
-    time.sleep(0.3)
-    p.drain(0.05)
+    p.pump_sleep(0.35)
     assert sender.poll() is None, "accept key 'a' succeeded at 20x7 below 30x10 guard"
     assert os.listdir(out_dir) == [], f"unexpected files saved at 20x7: {{os.listdir(out_dir)!r}}"
 
@@ -1995,8 +2032,7 @@ try:
         if seen_middle and seen_ext:
             break
         p.write(b"j" if step % 3 != 2 else b"\x1b[6~")
-        time.sleep(0.08)
-        p.drain(0.05)
+        p.pump_sleep(0.12)
 
     screen.feed(bytes(p.buf[cursor:]))
     final_body = screen.joined_rows(end_row=6)
@@ -2009,10 +2045,11 @@ try:
 
     # Close modal with Esc, then decline with 'n' (must still work at 20x7).
     p.write(b"\x1b")
-    time.sleep(0.1)
-    p.drain(0.05)
+    p.pump_sleep(0.15)
     p.write(b"n")
-    send_rc, _out, _err = wait_process_exit(sender, timeout=10.0, desc="sender decline at 20x7")
+    send_rc, _out, _err = wait_process_exit(
+        sender, timeout=10.0, desc="sender decline at 20x7", pty_proc=p
+    )
     sender = None
     assert send_rc != 0, f"expected sender non-zero on decline at 20x7, got {{send_rc}}"
 
